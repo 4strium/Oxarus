@@ -141,12 +141,6 @@ def _safe_error_message(error: Exception) -> str:
     )
 
 
-def _safe_content_type(value: str) -> str:
-    media_type = value.split(";", 1)[0].strip().lower()
-    if re.fullmatch(r"[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+", media_type):
-        return media_type
-    return "unknown"
-
 
 def _jpeg_eoi_offset(content: bytes) -> int | None:
     """Return the offset after JPEG EOI, parsing marker lengths to skip metadata."""
@@ -217,35 +211,6 @@ def _extract_jpeg_prefixed_mpeg_ts(content: bytes) -> bytes | None:
             return None
     return transport_stream
 
-
-def _hls_payload_kind(content: bytes) -> str:
-    if not content:
-        return "empty"
-    if content.startswith(b"\xff\xd8"):
-        return (
-            "jpeg-prefixed-mpeg-ts"
-            if _extract_jpeg_prefixed_mpeg_ts(content) is not None
-            else "jpeg"
-        )
-    sample = content[:512].lstrip().lower()
-    if sample.startswith(b"#extm3u"):
-        return "hls-playlist"
-    if sample.startswith((b"<!doctype html", b"<html")):
-        return "html"
-    if sample.startswith((b"{", b"[")):
-        return "json"
-    if any(marker in content[:64] for marker in (b"ftyp", b"styp", b"moof")):
-        return "fragmented-mp4"
-    if content.startswith(b"ID3"):
-        return "mpeg-ts-id3"
-    if (
-        len(content) >= 188
-        and content[0] == 0x47
-        and (len(content) < 376 or content[188] == 0x47)
-        and (len(content) < 564 or content[376] == 0x47)
-    ):
-        return "mpeg-ts"
-    return "other"
 
 
 # --------------------------------------------------------------------------- #
@@ -775,23 +740,47 @@ async def _run_job(
                 if not playlist_url:
                     raise RuntimeError("HLS capture finished without a playlist URL")
                 result_quality = result.get("quality") if isinstance(result, dict) else None
-                raw_variants = result.get("variants") if isinstance(result, dict) else None
-                captured_variants = (
-                    [variant for variant in raw_variants if isinstance(variant, dict)]
-                    if isinstance(raw_variants, list)
+                inline_content = (
+                    result.get("playlist_content")
+                    if isinstance(result, dict)
                     else None
                 )
-                job.media = await _probe_hls(
-                    playlist_url,
-                    provider=job.provider,
-                    captured_variants=captured_variants,
-                    selected_quality=(
-                        job.requested_quality if job.variant_selection else None
-                    ),
-                    selected_audio_group=(
-                        job.audio_group if job.variant_selection else None
-                    ),
+                inline_base_url = (
+                    result.get("playlist_base_url")
+                    if isinstance(result, dict)
+                    else None
                 )
+                if isinstance(inline_content, str) and isinstance(inline_base_url, str):
+                    if (
+                        not inline_content.lstrip("\ufeff \t\r\n").startswith("#EXTM3U")
+                        or not is_safe_hls_url(inline_base_url)
+                    ):
+                        raise RuntimeError("Captured inline HLS playlist is invalid")
+                    job.media = {
+                        "_source_url": playlist_url,
+                        "playlist_content": inline_content,
+                        "playlist_base_url": inline_base_url,
+                        "quality": result_quality or "Auto",
+                        "variants": [],
+                    }
+                else:
+                    raw_variants = result.get("variants") if isinstance(result, dict) else None
+                    captured_variants = (
+                        [variant for variant in raw_variants if isinstance(variant, dict)]
+                        if isinstance(raw_variants, list)
+                        else None
+                    )
+                    job.media = await _probe_hls(
+                        playlist_url,
+                        provider=job.provider,
+                        captured_variants=captured_variants,
+                        selected_quality=(
+                            job.requested_quality if job.variant_selection else None
+                        ),
+                        selected_audio_group=(
+                            job.audio_group if job.variant_selection else None
+                        ),
+                    )
                 job.source_url = job.media.pop("_source_url", playlist_url)
                 probed_quality = job.media.get("quality")
                 job.quality = (
@@ -1239,6 +1228,29 @@ def _find_hls_variant(
     return None
 
 
+def _inline_hls_segments_without_byte_ranges(
+    playlist_content: str | None,
+    playlist_base_url: str | None,
+) -> set[str]:
+    if not playlist_content or not playlist_base_url:
+        return set()
+
+    upper_playlist = playlist_content.upper()
+    if (
+        "#EXTINF:" not in upper_playlist
+        or "#EXT-X-STREAM-INF:" in upper_playlist
+        or re.search(r"(?im)^#EXT-X-BYTERANGE:", playlist_content)
+        or re.search(r"(?i)\bBYTERANGE\s*=", playlist_content)
+    ):
+        return set()
+
+    return {
+        urljoin(playlist_base_url, line.strip())
+        for line in playlist_content.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+
+
 def register_hls_session(
     playlist_url: str,
     provider: str,
@@ -1246,6 +1258,8 @@ def register_hls_session(
     *,
     variants: list[dict[str, Any]] | None = None,
     selected_variant: dict[str, Any] | None = None,
+    playlist_content: str | None = None,
+    playlist_base_url: str | None = None,
 ) -> str:
     """Register a proxied HLS session and return its /hls/... URL."""
     variant_filter = _variant_filter(variants, selected_variant)
@@ -1266,11 +1280,28 @@ def register_hls_session(
         f"{url}::{group or ''}"
         for url, group in sorted(variant_filter, key=lambda item: (item[0], item[1] or ""))
     )
-    session_id = hashlib.sha256(
-        f"{provider}:{playlist_url}:{selection_key}".encode()
-    ).hexdigest()[:24]
+    if playlist_content is not None and (
+        not is_safe_hls_url(playlist_url)
+        or not playlist_content.lstrip("\ufeff \t\r\n").startswith("#EXTM3U")
+        or not isinstance(playlist_base_url, str)
+        or not is_safe_hls_url(playlist_base_url)
+    ):
+        raise HTTPException(502, "Captured inline HLS playlist is invalid")
+    identity = f"{provider}:{playlist_url}:{selection_key}"
+    if playlist_content is not None:
+        identity += ":" + hashlib.sha256(playlist_content.encode()).hexdigest()
+    session_id = hashlib.sha256(identity.encode()).hexdigest()[:24]
+    header_sets = hls_header_sets(playlist_url, provider)
+    if playlist_base_url is not None:
+        base_parts = urlsplit(playlist_base_url)
+        player_origin = f"{base_parts.scheme}://{base_parts.netloc}"
+        player_headers = (f"{player_origin}/", player_origin)
+        header_sets = [player_headers] + [
+            headers for headers in header_sets if headers != player_headers
+        ]
     hls_sessions[session_id] = {
         "url": playlist_url,
+        "provider": provider,
         "created": time.time(),
         "last_access": time.time(),
         "allowed_hosts": {urlsplit(playlist_url).hostname},
@@ -1278,8 +1309,17 @@ def register_hls_session(
         "variant_quality_filter": quality_filter or None,
         "selected_quality": selected_quality,
         "selected_audio_group": selected_audio_group,
+        "playlist_content": playlist_content,
+        "playlist_base_url": playlist_base_url,
+        "range_ignored_segments": (
+            _inline_hls_segments_without_byte_ranges(
+                playlist_content, playlist_base_url
+            )
+            if provider == "nontongo"
+            else set()
+        ),
         # Header sets (referer, origin) to try; the successful one is cached per host.
-        "header_sets": hls_header_sets(playlist_url, provider),
+        "header_sets": header_sets,
         "host_header_index": {},
     }
     url = f"{base_url(request)}/hls/{session_id}/{_encode_hls_resource(playlist_url)}"
@@ -1704,6 +1744,8 @@ async def _serve_play(request: Request, provider: str, token: str, expected_mode
                     request,
                     variants=variants,
                     selected_variant=selected_variant,
+                    playlist_content=getattr(probe, "playlist_content", None),
+                    playlist_base_url=getattr(probe, "playlist_base_url", None),
                 ),
                 status_code=307,
             )
@@ -1738,6 +1780,8 @@ async def _serve_play(request: Request, provider: str, token: str, expected_mode
                 request,
                 variants=variants,
                 selected_variant=selected_variant,
+                playlist_content=job.media.get("playlist_content"),
+                playlist_base_url=job.media.get("playlist_base_url"),
             ),
             status_code=307,
         )
@@ -2009,153 +2053,126 @@ async def hls(
     if not session:
         raise HTTPException(404, "HLS session expired")
 
-    upstream_url = _decode_hls_resource(resource)
-    parsed = urlsplit(upstream_url)
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise HTTPException(400, "Invalid HLS destination")
-    if parsed.hostname not in session["allowed_hosts"]:
-        raise HTTPException(403, "HLS destination not authorized")
+    requested_url = _decode_hls_resource(resource)
+    inline_root = (
+        session.get("playlist_content") is not None
+        and requested_url == session.get("url")
+    )
+    range_header = request.headers.get("range")
+    if requested_url in session.get("range_ignored_segments", ()):
+        range_header = None
+    if inline_root:
+        upstream_url = session.get("playlist_base_url") or requested_url
+        parsed = urlsplit(upstream_url)
+        upstream_status = 200
+        upstream_headers: dict[str, str] = {}
+        upstream_content = session["playlist_content"].encode("utf-8")
+        content_type = "application/vnd.apple.mpegurl"
+    else:
+        upstream_url = requested_url
+        parsed = urlsplit(upstream_url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise HTTPException(400, "Invalid HLS destination")
+        if parsed.hostname not in session["allowed_hosts"]:
+            raise HTTPException(403, "HLS destination not authorized")
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(20.0, connect=10.0),
+                follow_redirects=False,
+            ) as client:
+                header_sets = session["header_sets"]
+                host_index = session["host_header_index"]
+                first = host_index.get(parsed.hostname, 0)
+                order = [first] + [i for i in range(len(header_sets)) if i != first]
+                upstream = None
+                for index in order:
+                    referer, origin = header_sets[index]
+                    upstream = await client.get(
+                        upstream_url,
+                        headers=_hls_request_headers(referer, origin, range_header),
+                    )
+                    if upstream.status_code != 403:
+                        host_index[parsed.hostname] = index
+                        break
+
+                # Follow same-site playlist redirects, but never arbitrary cross-site redirects.
+                for _ in range(3):
+                    location = upstream.headers.get("location")
+                    if not (300 <= upstream.status_code < 400 and location):
+                        break
+                    target = urljoin(upstream_url, location)
+                    target_parts = urlsplit(target)
+                    if (
+                        target_parts.scheme != "https"
+                        or not target_parts.hostname
+                        or not (
+                            target_parts.hostname in session["allowed_hosts"]
+                            or _same_site(target_parts.hostname, parsed.hostname)
+                        )
+                    ):
+                        break
+                    session["allowed_hosts"].add(target_parts.hostname)
+                    upstream_url, parsed = target, target_parts
+                    referer, origin = header_sets[
+                        host_index.get(parsed.hostname, order[0])
+                    ]
+                    upstream = await client.get(
+                        upstream_url,
+                        headers=_hls_request_headers(referer, origin, range_header),
+                    )
+        except httpx.HTTPError as exc:
+            raise HTTPException(502, f"HLS source unreachable: {exc}") from exc
+
+        upstream_status = upstream.status_code
+        upstream_headers = upstream.headers
+        upstream_content = upstream.content
+        content_type = upstream_headers.get("content-type", "")
 
     session["last_access"] = time.time()
-    try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(20.0, connect=10.0),
-            follow_redirects=False,
-        ) as client:
-            header_sets = session["header_sets"]
-            host_index = session["host_header_index"]
-            first = host_index.get(parsed.hostname, 0)
-            order = [first] + [i for i in range(len(header_sets)) if i != first]
-            upstream = None
-            range_header = request.headers.get("range")
-            for index in order:
-                referer, origin = header_sets[index]
-                upstream = await client.get(
-                    upstream_url,
-                    headers=_hls_request_headers(referer, origin, range_header),
-                )
-                if upstream.status_code != 403:
-                    host_index[parsed.hostname] = index
-                    break
-
-            # m3u8 proxies sometimes return a 307 to a neighboring node on the
-            # same domain; follow it (up to 3 hops, same-site hosts only).
-            for _ in range(3):
-                location = upstream.headers.get("location")
-                if not (300 <= upstream.status_code < 400 and location):
-                    break
-                target = urljoin(upstream_url, location)
-                target_parts = urlsplit(target)
-                if (
-                    target_parts.scheme != "https"
-                    or not target_parts.hostname
-                    or not (
-                        target_parts.hostname in session["allowed_hosts"]
-                        or _same_site(target_parts.hostname, parsed.hostname)
-                    )
-                ):
-                    break
-                session["allowed_hosts"].add(target_parts.hostname)
-                upstream_url, parsed = target, target_parts
-                referer, origin = header_sets[host_index.get(parsed.hostname, order[0])]
-                upstream = await client.get(
-                    upstream_url,
-                    headers=_hls_request_headers(referer, origin, range_header),
-                )
-    except httpx.HTTPError as exc:
-        raise HTTPException(502, f"HLS source unreachable: {exc}") from exc
-
-    content_type = upstream.headers.get("content-type", "")
     is_mp4_proxy = parsed.path.rstrip("/").rsplit("/", 1)[-1].lower() == "mp4-proxy"
     decoded_transport_stream = None
     if (
-        upstream.status_code == 200
-        and not upstream.headers.get("content-range")
+        upstream_status == 200
+        and not upstream_headers.get("content-range")
         and is_mp4_proxy
     ):
-        decoded_transport_stream = _extract_jpeg_prefixed_mpeg_ts(upstream.content)
+        decoded_transport_stream = _extract_jpeg_prefixed_mpeg_ts(upstream_content)
 
-    if cfg.get("hls_debug", False):
-        origin = request.headers.get("origin", "-")
-        if origin != "-":
-            origin_parts = urlsplit(origin)
-            scheme = origin_parts.scheme if origin_parts.scheme in {"http", "https"} else "unknown"
-            origin = f"{scheme}://{origin_parts.hostname or 'unknown'}"
-        range_header = request.headers.get("range", "-")
-        if not re.fullmatch(r"bytes=\d*-\d*(?:,\d*-\d*)*", range_header):
-            range_header = "invalid" if range_header != "-" else "-"
-        safe_content_type = _safe_content_type(content_type)
-        payload_kind = (
-            "jpeg-prefixed-mpeg-ts"
-            if decoded_transport_stream is not None
-            else _hls_payload_kind(upstream.content)
-        )
-        log.info(
-            "HLS proxy response upstream=%s status=%d type=%s bytes=%d payload=%s origin=%s range=%s",
-            _safe_upstream_label(upstream_url),
-            upstream.status_code,
-            safe_content_type,
-            len(upstream.content),
-            payload_kind,
-            origin,
-            range_header,
-        )
-        if (
-            upstream.status_code < 400
-            and (
-                payload_kind in {"html", "json"}
-                or safe_content_type == "text/html"
-                or safe_content_type == "application/json"
-                or safe_content_type.endswith("+json")
-            )
-        ):
-            log.warning(
-                "HLS proxy received a non-media-looking response from %s: type=%s payload=%s bytes=%d",
-                _safe_upstream_label(upstream_url),
-                safe_content_type,
-                payload_kind,
-                len(upstream.content),
-            )
 
-    if upstream.status_code >= 400:
+    if upstream_status >= 400:
         return Response(
-            upstream.content,
-            status_code=upstream.status_code,
-            headers=_hls_response_headers(upstream),
+            upstream_content,
+            status_code=upstream_status,
+            headers=_hls_response_headers(upstream) if not inline_root else {},
         )
-    if 300 <= upstream.status_code < 400:
+    if 300 <= upstream_status < 400:
         raise HTTPException(502, "HLS redirect rejected")
 
 
     is_playlist = (
         parsed.path.lower().endswith((".m3u8", ".m3u"))
         or "mpegurl" in content_type.lower()
-        or upstream.content.startswith(b"#EXTM3U")
+        or upstream_content.startswith(b"#EXTM3U")
     )
     if not is_playlist:
-        response_content = upstream.content
+        response_content = upstream_content
         response_type = content_type or "application/octet-stream"
-        response_headers = _hls_response_headers(upstream)
+        response_headers = _hls_response_headers(upstream) if not inline_root else {}
         if decoded_transport_stream is not None:
             response_content = decoded_transport_stream
             response_type = "video/mp2t"
             response_headers.pop("accept-ranges", None)
             response_headers.pop("etag", None)
-            if cfg.get("hls_debug", False):
-                log.info(
-                    "HLS proxy decoded upstream=%s wrapper_bytes=%d media_bytes=%d type=video/mp2t",
-                    _safe_upstream_label(upstream_url),
-                    len(upstream.content) - len(decoded_transport_stream),
-                    len(decoded_transport_stream),
-                )
+
         return Response(
             response_content,
-            status_code=upstream.status_code,
+            status_code=upstream_status,
             media_type=response_type,
             headers=response_headers,
         )
 
-    text = upstream.content.decode("utf-8", errors="replace")
+    text = upstream_content.decode("utf-8", errors="replace")
     variant_filter = session.get("variant_filter")
     if variant_filter and "#EXT-X-STREAM-INF:" in text:
         text = _filter_hls_master(
@@ -2167,9 +2184,8 @@ async def hls(
             selected_audio_group=session.get("selected_audio_group"),
         )
 
-    # Atlantic uses several CDNs/domains for child playlists and segments.
-    # They become authorized only after appearing in a playlist from an
-    # already-authorized domain.
+    # Child playlist and segment hosts become authorized only after appearing
+    # in a manifest fetched from an already-authorized domain.
     playlist_uris = re.findall(r'URI="([^"]+)"', text)
     playlist_uris.extend(
         line.strip()
@@ -2179,7 +2195,7 @@ async def hls(
     playlist_hosts = set()
     for uri in playlist_uris:
         target = urlsplit(urljoin(upstream_url, uri))
-        if target.scheme == "https" and target.hostname:
+        if is_safe_hls_url(urljoin(upstream_url, uri)):
             playlist_hosts.add(target.hostname)
     session["allowed_hosts"].update(playlist_hosts)
 
@@ -2190,7 +2206,7 @@ async def hls(
         target_parts = urlsplit(target)
         if (
             target_parts.hostname not in session["allowed_hosts"]
-            or target_parts.scheme != "https"
+            or not is_safe_hls_url(target)
         ):
             raise HTTPException(403, "External HLS URI not authorized")
         return f"{match.group(1)}{_hls_proxy_url(request, session_id, target)}{match.group(3)}"
@@ -2204,7 +2220,7 @@ async def hls(
             target_parts = urlsplit(target)
             if (
                 target_parts.hostname not in session["allowed_hosts"]
-                or target_parts.scheme != "https"
+                or not is_safe_hls_url(target)
             ):
                 raise HTTPException(403, "External HLS URI not authorized")
             line = line.replace(stripped, _hls_proxy_url(request, session_id, target), 1)

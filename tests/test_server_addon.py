@@ -3,6 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("TMDB_API_KEY", "test-key")
@@ -115,6 +116,127 @@ class ServerAddonTests(unittest.TestCase):
             all(call_headers["Range"] == "bytes=10-12" for _, call_headers in fake_client.calls)
         )
 
+    def test_nontongo_inline_segments_ignore_range_without_byte_ranges(self):
+        session_id = "nontongo-no-range-test"
+        segment_url = "https://cdn.example/segment.ts"
+        playlist = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            "#EXTINF:4.0,\n"
+            f"{segment_url}\n"
+            "#EXT-X-ENDLIST\n"
+        )
+        ignored_segments = server._inline_hls_segments_without_byte_ranges(
+            playlist, "https://player.vidmario.net/"
+        )
+        self.assertEqual(ignored_segments, {segment_url})
+        server.hls_sessions[session_id] = {
+            "url": "https://player.vidmario.net/__oxarus_blob__/captured.m3u8",
+            "provider": "nontongo",
+            "created": server.time.time(),
+            "last_access": server.time.time(),
+            "allowed_hosts": {"player.vidmario.net", "cdn.example"},
+            "playlist_content": playlist,
+            "playlist_base_url": "https://player.vidmario.net/",
+            "range_ignored_segments": ignored_segments,
+            "header_sets": [("https://player.vidmario.net/", "https://player.vidmario.net")],
+            "host_header_index": {},
+        }
+        self.addCleanup(server.hls_sessions.pop, session_id, None)
+
+        class FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                self.calls = []
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, *, headers):
+                self.calls.append((url, headers))
+                return server.httpx.Response(
+                    200,
+                    content=b"complete-segment",
+                    headers={"Content-Type": "video/mp2t"},
+                )
+
+        fake_client = FakeAsyncClient()
+        resource = server._encode_hls_resource(segment_url)
+        with mock.patch.object(
+            server.httpx, "AsyncClient", return_value=fake_client
+        ):
+            response = self.client.get(
+                f"/hls/{session_id}/{resource}", headers={"Range": "bytes=0-"}
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b"complete-segment")
+        self.assertEqual(len(fake_client.calls), 1)
+        self.assertNotIn("Range", fake_client.calls[0][1])
+
+    def test_nontongo_inline_byterange_segments_forward_range(self):
+        session_id = "nontongo-byterange-test"
+        segment_url = "https://cdn.example/segment.ts"
+        playlist = (
+            "#EXTM3U\n"
+            "#EXTINF:4.0,\n"
+            "#EXT-X-BYTERANGE:3@0\n"
+            f"{segment_url}\n"
+        )
+        ignored_segments = server._inline_hls_segments_without_byte_ranges(
+            playlist, "https://player.vidmario.net/"
+        )
+        self.assertEqual(ignored_segments, set())
+        server.hls_sessions[session_id] = {
+            "url": "https://player.vidmario.net/__oxarus_blob__/captured.m3u8",
+            "provider": "nontongo",
+            "created": server.time.time(),
+            "last_access": server.time.time(),
+            "allowed_hosts": {"player.vidmario.net", "cdn.example"},
+            "playlist_content": playlist,
+            "playlist_base_url": "https://player.vidmario.net/",
+            "range_ignored_segments": ignored_segments,
+            "header_sets": [("https://player.vidmario.net/", "https://player.vidmario.net")],
+            "host_header_index": {},
+        }
+        self.addCleanup(server.hls_sessions.pop, session_id, None)
+
+        class FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                self.calls = []
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, *, headers):
+                self.calls.append((url, headers))
+                return server.httpx.Response(
+                    206,
+                    content=b"abc",
+                    headers={
+                        "Content-Type": "video/mp2t",
+                        "Content-Range": "bytes 0-2/100",
+                    },
+                )
+
+        fake_client = FakeAsyncClient()
+        resource = server._encode_hls_resource(segment_url)
+        with mock.patch.object(
+            server.httpx, "AsyncClient", return_value=fake_client
+        ):
+            response = self.client.get(
+                f"/hls/{session_id}/{resource}", headers={"Range": "bytes=0-2"}
+            )
+
+        self.assertEqual(response.status_code, 206)
+        self.assertEqual(response.content, b"abc")
+        self.assertEqual(fake_client.calls[0][1]["Range"], "bytes=0-2")
+
     def _stubbed(self):
         providers = [
             StubProvider("atlantic", "Atlantic", 10),
@@ -213,6 +335,63 @@ class ServerAddonTests(unittest.TestCase):
             ).status_code,
             400,
         )
+
+    def test_play_hls_proxies_captured_blob_playlist_from_memory(self):
+        content = ResolvedContent(
+            tmdb_id="603", imdb_id="tt0133093", title="The Matrix", media_type="movie"
+        )
+        playlist = (
+            "#EXTM3U\n"
+            "#EXT-X-TARGETDURATION:3\n"
+            "#EXTINF:1.0,\n"
+            "https://v1.infinix.st/api?d=opaque&seg=l1080s_seg00000.png\n"
+        )
+        server.probe_cache.put(
+            addon.probe_cache_key("nontongo", content),
+            ProbeResult(
+                available=True,
+                playlist_url="https://player.vidmario.net/__oxarus_blob__/blob-id.m3u8",
+                playlist_content=playlist,
+                playlist_base_url="https://player.vidmario.net/",
+                quality="Auto",
+            ),
+        )
+        token = addon.encode_play_token(
+            {
+                "provider": "nontongo",
+                "tmdb_id": "603",
+                "imdb_id": "tt0133093",
+                "media_type": "movie",
+                "mode": "hls",
+            },
+            addon.signing_secret(server.cfg),
+        )
+
+        play = self.client.get(
+            f"/play/hls/nontongo/{token}", follow_redirects=False
+        )
+        self.assertEqual(play.status_code, 307)
+        root_path = urlsplit(play.headers["location"]).path
+        session_id = root_path.split("/hls/", 1)[1].split("/", 1)[0]
+        session = server.hls_sessions[session_id]
+        self.addCleanup(server.hls_sessions.pop, session_id, None)
+        self.assertEqual(session["provider"], "nontongo")
+        self.assertEqual(
+            session["range_ignored_segments"],
+            {"https://v1.infinix.st/api?d=opaque&seg=l1080s_seg00000.png"},
+        )
+        with mock.patch.object(
+            server.httpx, "AsyncClient", side_effect=AssertionError("blob must stay in memory")
+        ):
+            response = self.client.get(root_path)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("#EXTINF:1.0,", response.text)
+        segment_line = next(
+            line for line in response.text.splitlines() if line.startswith("http://testserver/hls/")
+        )
+        self.assertNotIn("v1.infinix.st", segment_line)
+        self.assertNotIn("blob:", response.text)
 
     def test_play_hls_applies_quality_selection_from_signed_token(self):
         content = ResolvedContent(
@@ -487,7 +666,10 @@ class ServerAddonTests(unittest.TestCase):
         scrapers = r.json()["scrapers"]
         self.assertEqual(
             [(s["id"], s["filename"]) for s in scrapers],
-            [("oxarus-atlantic", "providers/atlantic.js")],
+            [
+                ("oxarus-atlantic", "providers/atlantic.js"),
+                ("oxarus-nontongo", "providers/nontongo.js"),
+            ],
         )
         for scraper in scrapers:
             self.assertEqual(scraper["supportedTypes"], ["movie", "tv"])
@@ -503,7 +685,7 @@ class ServerAddonTests(unittest.TestCase):
         self.assertIn('"Configured Atlantic"', response.text)
 
     def test_provider_plugin_js_per_provider(self):
-        for provider_id in ("atlantic",):
+        for provider_id in ("atlantic", "nontongo"):
             r = self.client.get(f"/providers/{provider_id}.js")
             self.assertEqual(r.status_code, 200, provider_id)
             self.assertTrue(r.headers["content-type"].startswith("application/javascript"))
@@ -526,7 +708,7 @@ class ServerAddonTests(unittest.TestCase):
     def test_plugin_provider_js_alias_under_manifest_dir(self):
         # Nuvio resolves the manifest's relative filename against the
         # manifest URL, so /plugin/manifest.json -> /plugin/providers/{id}.js.
-        for provider_id in ("atlantic",):
+        for provider_id in ("atlantic", "nontongo"):
             alias = self.client.get(f"/plugin/providers/{provider_id}.js")
             self.assertEqual(alias.status_code, 200, provider_id)
             self.assertEqual(alias.text, self.client.get(f"/providers/{provider_id}.js").text)

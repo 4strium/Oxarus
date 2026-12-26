@@ -6,7 +6,8 @@
   "api_key": "",
   "stream_provider": "atlantic",
   "providers": [
-    { "id": "atlantic", "name": "Atlantic", "enabled": true, "priority": 10 }
+    { "id": "atlantic", "name": "Atlantic", "enabled": true, "priority": 10 },
+    { "id": "nontongo", "name": "NontonGo", "enabled": true, "priority": 20 }
   ],
   "addon": {
     "id": "com.oxarus.providers",
@@ -28,7 +29,6 @@
   "download_file_before": false,
   "hls_session_ttl_seconds": 7200,
   "hls_candidate_grace_seconds": 6,
-  "hls_debug": true,
   "video_extensions": [".mp4", ".mkv"],
   "provider": {
     "name": "Oxarus",

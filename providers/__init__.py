@@ -10,10 +10,12 @@ from providers.base import (
     ProviderSource,
     ResolvedContent,
 )
+from providers.nontongo import NontonGoProvider
 
 __all__ = [
     "AtlanticProvider",
     "BaseProvider",
+    "NontonGoProvider",
     "ProbeResult",
     "Provider",
     "ProviderSource",
@@ -24,7 +26,7 @@ __all__ = [
     "provider_source_config",
 ]
 
-_PROVIDER_TYPES: tuple[type[BaseProvider], ...] = (AtlanticProvider,)
+_PROVIDER_TYPES: tuple[type[BaseProvider], ...] = (AtlanticProvider, NontonGoProvider)
 _PROVIDER_CLASSES = {provider.id: provider for provider in _PROVIDER_TYPES}
 
 

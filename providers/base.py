@@ -22,6 +22,9 @@ class ProviderSource:
     url_markers: tuple[str, ...] = ()
     tmdb_supported: bool = True
     hls_referer: bool = True
+    play_button_selector: str | None = None
+    capture_blob_playlists: bool = False
+    block_popups: bool = False
 
 
 @dataclass
@@ -33,6 +36,8 @@ class ProbeResult:
     title: str | None = None
     error: str | None = None
     variants: list[dict[str, Any]] = field(default_factory=list)
+    playlist_content: str | None = None
+    playlist_base_url: str | None = None
 
 
 @runtime_checkable
@@ -74,12 +79,27 @@ async def _extract_probe(provider_id: str, content: ResolvedContent) -> ProbeRes
         result = await result
     if isinstance(result, dict):
         playlist_url = result.get("playlist_url") or result.get("url")
-        if isinstance(playlist_url, str) and playlist_url.startswith(
-            ("http://", "https://")
+        playlist_content = result.get("playlist_content")
+        if (
+            isinstance(playlist_url, str)
+            and playlist_url.startswith(("http://", "https://"))
+            and (
+                playlist_content is None
+                or (
+                    isinstance(playlist_content, str)
+                    and playlist_content.lstrip("\ufeff \t\r\n").startswith("#EXTM3U")
+                )
+            )
         ):
             return ProbeResult(
                 available=True,
                 playlist_url=playlist_url,
+                playlist_content=playlist_content
+                if isinstance(playlist_content, str)
+                else None,
+                playlist_base_url=result.get("playlist_base_url")
+                if isinstance(result.get("playlist_base_url"), str)
+                else None,
                 quality=result.get("quality")
                 if isinstance(result.get("quality"), str)
                 else None,

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -352,6 +353,145 @@ class HlsFallbackTests(unittest.TestCase):
                 )
             )
         run_ffmpeg.assert_not_called()
+
+    def test_blob_hls_playlist_is_validated_without_fetching_a_blob_url(self):
+        blob_url = "blob:https://player.vidmario.net/39f59085-d3d3-472b-baa2-14ffd86c8542"
+        playlist = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            "#EXT-X-TARGETDURATION:3\n"
+            "#EXTINF:1.084422,\n"
+            "https://v1.infinix.st/api?d=opaque&seg=l1080s_seg00000.png\n"
+        )
+        candidate = downloader._blob_playlist_candidate(blob_url, playlist)
+        self.assertIsNotNone(candidate)
+        self.assertTrue(candidate["inline"])
+        self.assertTrue(candidate["url"].startswith("https://player.vidmario.net/"))
+
+        client = FakeAsyncClient({})
+        with mock.patch.object(downloader.httpx, "AsyncClient", return_value=client):
+            selected = asyncio.run(
+                downloader._select_playable_hls_candidate([candidate], "nontongo")
+            )
+
+        self.assertEqual(selected["playlist_content"], playlist)
+        self.assertEqual(selected["playlist_base_url"], "https://player.vidmario.net/")
+        self.assertEqual(client.calls, [])
+        self.assertFalse(
+            downloader._inline_playlist_links_safe(
+                playlist.replace("https://v1.infinix.st", "http://127.0.0.1"),
+                "https://player.vidmario.net/",
+            )
+        )
+
+    def test_nontongo_browser_script_counts_popups_and_applies_protections(self):
+        script = downloader._nontongo_init_script(block_popups=True)
+        self.assertIn("URL.createObjectURL", script)
+        self.assertIn("window.__oxarusBlobPlaylists", script)
+        self.assertIn("window.__oxarusBlobHookInstalled = true", script)
+        self.assertIn("window.__oxarusPopupAttempts += 1", script)
+        self.assertIn("window.__oxarusPopupHookInstalled = true", script)
+        self.assertIn("closed: false", script)
+        self.assertIn("postMessage() {}", script)
+        self.assertIn("new Proxy(originalFunction", script)
+        self.assertIn("window.eval =", script)
+        self.assertIn('window.close = noop', script)
+        self.assertIn('"outerWidth"', script)
+        self.assertIn("stopImmediatePropagation", script)
+
+    def test_nontongo_extracts_playlist_embedded_in_json_response(self):
+        playlist = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            "#EXTINF:1.084422,\n"
+            "https://v1.infinix.st/api?d=opaque&seg=l1080s_seg00000.png\n"
+        )
+        payload = json.dumps({"source": {"manifest": playlist}})
+
+        manifests = downloader._extract_hls_manifests_from_json(payload)
+        candidate = downloader._inline_playlist_candidate(
+            manifests[0],
+            "https://player.vidmario.net/embed/episode?private=value",
+            "json",
+        )
+
+        self.assertEqual(manifests, [playlist])
+        self.assertIsNotNone(candidate)
+        self.assertEqual(candidate["capture_source"], "json")
+        self.assertEqual(candidate["base_url"], "https://player.vidmario.net/")
+        self.assertIn("/__oxarus_blob__/", candidate["url"])
+        self.assertTrue(
+            downloader._inline_playlist_links_safe(
+                candidate["content"], candidate["base_url"]
+            )
+        )
+
+    def test_nontongo_headless_launch_uses_chromium_channel(self):
+        launch_options = downloader._nontongo_launch_options()
+        self.assertTrue(launch_options["headless"])
+        self.assertEqual(launch_options["channel"], "chromium")
+        self.assertIn(
+            "--disable-blink-features=AutomationControlled",
+            launch_options["args"],
+        )
+        self.assertEqual(
+            launch_options["ignore_default_args"], ["--enable-automation"]
+        )
+
+    def test_nontongo_headless_context_uses_chromium_profile(self):
+        browser_user_agent = (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) HeadlessChrome/130.0.0.0 Safari/537.36"
+        )
+
+        profile = downloader._nontongo_headless_context_options(browser_user_agent)
+
+        self.assertIn("Chrome/130.0.0.0", profile["user_agent"])
+        self.assertNotIn("HeadlessChrome", profile["user_agent"])
+        self.assertEqual(profile["viewport"], {"width": 1366, "height": 650})
+        self.assertEqual(profile["screen"], {"width": 1366, "height": 768})
+        self.assertEqual(profile["locale"], "fr-FR")
+        self.assertEqual(profile["timezone_id"], "Europe/Paris")
+
+    def test_nontongo_ad_block_matches_host_boundaries(self):
+        self.assertTrue(
+            downloader._is_nontongo_ad_url("https://www.intelligenceadx.com/script.js")
+        )
+        self.assertTrue(
+            downloader._is_nontongo_ad_url("https://s10.histats.com/script.js")
+        )
+        self.assertFalse(
+            downloader._is_nontongo_ad_url("https://notintelligenceadx.com/script.js")
+        )
+        self.assertFalse(
+            downloader._is_nontongo_ad_url("https://player.vidmario.net/script.js")
+        )
+
+    def test_nontongo_debugger_rewrite_preserves_properties_and_object_keys(self):
+        source = "debugger; item.debugger; ({debugger: true}); debugger;"
+
+        rewritten, count = downloader._remove_debugger_statements(source)
+
+        self.assertEqual(count, 2)
+        self.assertEqual(rewritten, "void 0; item.debugger; ({debugger: true}); void 0;")
+
+    def test_nontongo_antidevtools_match_uses_script_path_not_query(self):
+        self.assertTrue(
+            downloader._is_nontongo_antidevtools_script(
+                "https://nontongo.example/assets/disable-devtool.js?version=1"
+            )
+        )
+        self.assertTrue(
+            downloader._is_nontongo_antidevtools_script(
+                "https://nontongo.example/assets/devtools-detect.min.js"
+            )
+        )
+        self.assertFalse(
+            downloader._is_nontongo_antidevtools_script(
+                "https://nontongo.example/assets/player.js?name=disable-devtool"
+            )
+        )
+
 
     def test_legacy_probe_rejects_master_when_all_variants_fail(self):
         master = "https://stream.example/helios/master.m3u8?sig=master"

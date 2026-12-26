@@ -67,10 +67,10 @@ Edit `config.json` for the rest:
   "public_url": "",
   "download_file_before": false,
   "hls_candidate_grace_seconds": 6,
-  "hls_debug": false,
   "stream_provider": "atlantic",
   "providers": [
-    { "id": "atlantic", "enabled": true, "priority": 10 }
+    { "id": "atlantic", "enabled": true, "priority": 10 },
+    { "id": "nontongo", "enabled": true, "priority": 20 }
   ],
   "addon": {
     "id": "com.oxarus.providers",
@@ -90,14 +90,13 @@ Edit `config.json` for the rest:
 - `hls_candidate_grace_seconds` controls how long Oxarus keeps observing the
   player after its first playlist, so it can capture an alternate master.
   The value is clamped to 0–30 seconds; the default is 6.
-- `hls_debug: false` keeps HLS proxy diagnostics off by default. Temporarily
-  set it to `true` when troubleshooting playback, then restart Oxarus.
+
 - `public_url`: the address Nuvio can reach, e.g.
   `http://192.168.1.25:9500`, when Nuvio runs on another device.
 - `providers`: the providers the addon checks, lowest `priority` first.
-  The currently registered id is `atlantic`. Set `enabled` to `false` to hide
-  a provider. If `providers` is absent, `stream_provider` is used as a
-  single-provider fallback.
+  The registered ids are `atlantic` and `nontongo` (NontonGo). Set `enabled`
+  to `false` to hide a provider. If `providers` is absent, `stream_provider`
+  is used as a single-provider fallback.
 - `addon`: manifest metadata (`id`, `version`, `name`, `description`),
   and timeout/TTL settings in seconds. Per-provider probing
   is capped by `provider_timeout_seconds`; one slow or broken provider never
@@ -127,7 +126,7 @@ Add `http://your-computer:9500/plugin/manifest.json` to Nuvio (replace `your-com
 ### Per-provider plugins
 
 The plugin manifest at `/plugin/manifest.json` lists one Nuvio plugin per
-enabled provider (for example, `oxarus-atlantic`). Each plugin is served,
+enabled provider (for example, `oxarus-atlantic` or `oxarus-nontongo`). Each plugin is served,
 generated from `provider/provider.template.js`, at
  `/providers/{provider}.js` (also aliased under `/plugin/providers/{provider}.js`,
  where Nuvio resolves the manifest's relative filename) and only asks the
@@ -173,7 +172,10 @@ without changing the Nuvio templates or API routes:
    and episode in that order. `tmdb_supported=False` makes Oxarus use the IMDb
    ID resolved from TMDB. If `url_markers` is non-empty, every marker must occur
    in a captured response URL. `hls_referer` controls whether the provider
-   Referer/Origin or a request without those headers is tried first.
+   Referer/Origin or a request without those headers is tried first. Optional
+   `play_button_selector`, `capture_blob_playlists`, and `block_popups` settings
+   support sites whose player requires a click, creates an HLS Blob, or opens
+   advertising tabs.
 2. Import the class in `providers/__init__.py` and add it to `_PROVIDER_TYPES`.
    This explicit registry drives `known_provider_ids()`, configuration,
    provider validation, and the generated per-provider plugin manifest. Export
@@ -185,6 +187,12 @@ without changing the Nuvio templates or API routes:
    possible, then run the test and lint commands below. Verify that
    `/plugin/manifest.json` includes the provider, `/providers/example.js` is
    generated, and a selection reaches the standard `/play/{mode}/...` route.
+
+`NontonGo` is registered as `nontongo`; its movie and episode URLs use the
+TMDB ID, and its adapter clicks `button#playBtn.play-btn`, blocks JavaScript
+popups, and captures the player's in-memory HLS playlist when it is exposed as
+a `blob:` URL. Oxarus serves that playlist through the normal HLS proxy and
+only forwards validated public HTTPS segment URLs.
 
 `BaseProvider` uses `downloader.extract_video_stream(..., stream_only=True)` for
 availability checks, and playback uses that same downloader dispatch. This
@@ -233,37 +241,10 @@ Make sure Chromium was installed with `playwright install chromium`. For HLS,
 confirm that the player supports `.m3u8` streams. Try the request again if the
 source has expired.
 
-To inspect what the HLS proxy is actually returning:
-
-1. Set `"hls_debug": true` in `config.json` and restart Oxarus.
-2. Keep the Oxarus terminal open, select the stream in Nuvio, and press Play.
-3. Look for `HLS debug` lines. They report the upstream host/resource category,
-   HTTP status, MIME type, response byte count, a payload classification,
-   request Origin, and Range header. They do not print playlist/segment bodies
-   or upstream query strings. HLS access-log paths are also shortened to hide
-   resource tokens.
-4. Interpret the results:
-   - `status=502` or another 5xx means the upstream CDN request failed.
-   - A 2xx playlist should show `payload=hls-playlist` and a non-zero byte
-     count. A 2xx segment should show a media classification such as
-     `mpeg-ts` or `fragmented-mp4` and non-zero bytes.
-   - A 2xx response classified as `html` or `json` is likely an error/challenge
-     page rather than video data; Oxarus emits a warning for it. `other` is only
-     a heuristic miss and is not, by itself, proof that the bytes are invalid.
-   - For a complete `200` response from `mp4-proxy`, Oxarus recognizes a JPEG
-     wrapper only when its parsed end marker is immediately followed by a
-     complete, packet-aligned MPEG-TS stream. It removes that wrapper and serves
-     the verified suffix as `video/mp2t`; debug output labels it
-     `jpeg-prefixed-mpeg-ts`. Other bodies and partial responses are unchanged.
-   - If playlists and segments return non-empty media payloads but Nuvio still
-     does not play, collect the player-side error/codec message as the next
-     diagnostic; HTTP 200 alone does not prove the player decoded the stream.
-5. Set `hls_debug` back to `false` and restart after collecting the relevant
-   lines.
-
-Before sharing logs or HAR files, remove API keys, play tokens, signed URLs,
-query strings, and cookies. The diagnostic log itself omits upstream URLs and
-bodies, but other application/browser logs can still contain sensitive values.
+If the provider is found but playback still fails, check the Oxarus logs for
+capture or HLS probe errors. A successful HTTP response alone does not guarantee
+that the player supports the stream's codecs. Before sharing logs or HAR files,
+remove API keys, play tokens, signed URLs, query strings, and cookies.
 
 **Download mode fails**
 

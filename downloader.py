@@ -1,14 +1,16 @@
 import asyncio
 import base64
 import binascii
+import hashlib
 import ipaddress
 import json
 import logging
 import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, urljoin, urlsplit, urlunsplit
 
 import httpx
 from playwright.async_api import Error as PlaywrightError
@@ -103,7 +105,9 @@ def _hls_embedded_headers(url: str) -> dict[str, str]:
         return {}
 
 
-def hls_header_sets(url: str, provider: str) -> list[tuple[str | None, str | None]]:
+def hls_header_sets(
+    url: str, provider: str, referer_url: str | None = None
+) -> list[tuple[str | None, str | None]]:
     """Build ordered Referer/Origin combinations for HLS requests.
 
     Some CDNs require the provider site's origin; others reject foreign
@@ -123,6 +127,15 @@ def hls_header_sets(url: str, provider: str) -> list[tuple[str | None, str | Non
         )
         if candidate not in sets:
             sets.append(candidate)
+
+    if referer_url:
+        parts = urlsplit(referer_url)
+        if parts.scheme == "https" and parts.hostname:
+            origin = f"{parts.scheme}://{parts.netloc}"
+            candidate = (referer_url.rstrip("/") + "/", origin)
+            if candidate in sets:
+                sets.remove(candidate)
+            sets.insert(0, candidate)
 
     # A request without Referer/Origin is also a valid option. The source
     # setting controls whether it is tried before or after site headers.
@@ -262,12 +275,14 @@ def _safe_url_label(url: str) -> str:
     return f"{parsed.hostname or 'unknown'}/{resource}"
 
 
+
 def _redact_urls(text: str) -> str:
     return re.sub(
         r"""https?://[^\s"'<>]+""",
         lambda match: _safe_url_label(match.group(0)),
         text,
     )
+
 
 
 def is_safe_hls_url(url: str) -> bool:
@@ -283,6 +298,263 @@ def is_safe_hls_url(url: str) -> bool:
     except ValueError:
         pass
     return True
+
+
+def _inline_playlist_candidate(
+    content: str,
+    source_url: str,
+    capture_source: str,
+    candidate_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Wrap a validated inline media playlist in a safe internal HTTPS URL."""
+    if not isinstance(content, str) or len(content.encode("utf-8")) > 2_000_000:
+        return None
+    if not is_hls_media_playlist(content):
+        return None
+    try:
+        source_parts = urlsplit(source_url)
+    except ValueError:
+        return None
+    origin = urlunsplit((source_parts.scheme, source_parts.netloc, "/", "", ""))
+    if source_parts.scheme != "https" or not is_safe_hls_url(origin):
+        return None
+
+    identifier = candidate_id or hashlib.sha256(content.encode()).hexdigest()[:24]
+    virtual_url = urlunsplit(
+        (
+            "https",
+            source_parts.netloc,
+            f"/__oxarus_blob__/{quote(identifier, safe='')}.m3u8",
+            "",
+            "",
+        )
+    )
+    return {
+        "url": virtual_url,
+        "content": content,
+        "base_url": origin,
+        "inline": True,
+        "capture_source": capture_source,
+    }
+
+
+def _blob_playlist_candidate(blob_url: str, content: str) -> dict[str, Any] | None:
+    """Turn a browser-local HLS Blob into a safe, stable internal playlist URL."""
+    if not isinstance(blob_url, str) or not blob_url.startswith("blob:"):
+        return None
+    try:
+        blob_parts = urlsplit(blob_url[5:])
+    except ValueError:
+        return None
+    blob_id = blob_parts.path.rstrip("/").rsplit("/", 1)[-1]
+    return _inline_playlist_candidate(
+        content,
+        urlunsplit((blob_parts.scheme, blob_parts.netloc, "/", "", "")),
+        "blob",
+        blob_id or None,
+    )
+
+
+def _extract_hls_manifests_from_json(payload: str) -> list[str]:
+    """Find media playlists embedded in a provider/player JSON response."""
+    if not isinstance(payload, str) or len(payload.encode("utf-8")) > 2_000_000:
+        return []
+    try:
+        data = json.loads(payload)
+    except (json.JSONDecodeError, RecursionError):
+        return []
+
+    manifests: list[str] = []
+    seen: set[str] = set()
+    pending = [data]
+    while pending and len(manifests) < 20:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif (
+            isinstance(value, str)
+            and len(value.encode("utf-8")) <= 2_000_000
+            and is_hls_media_playlist(value)
+            and value not in seen
+        ):
+            seen.add(value)
+            manifests.append(value)
+    return manifests
+
+
+def _inline_playlist_links_safe(content: str, base_url: str) -> bool:
+    """Reject inline manifests with non-HTTPS or non-public segment/key URLs."""
+    if not is_hls_media_playlist(content):
+        return False
+    uris = re.findall(r'URI="([^"]+)"', content)
+    uris.extend(
+        line.strip()
+        for line in content.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+    return bool(uris) and all(
+        is_safe_hls_url(urljoin(base_url, uri)) for uri in uris
+    )
+
+
+def _absolute_inline_playlist(content: str, base_url: str) -> str:
+    """Resolve relative HLS segment and key references before FFmpeg reads a file."""
+    content = re.sub(
+        r'(URI=")([^"]+)(")',
+        lambda match: f"{match.group(1)}{urljoin(base_url, match.group(2))}{match.group(3)}",
+        content,
+    )
+    lines = []
+    for line in content.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            line = line.replace(stripped, urljoin(base_url, stripped), 1)
+        lines.append(line)
+    return "".join(lines)
+
+
+def _blob_capture_init_script(block_popups: bool) -> str:
+    """Capture small HLS Blobs created in the page or player iframe."""
+    block_popup_script = (
+        "window.__oxarusPopupAttempts = 0; "
+        "window.open = function () { "
+        "window.__oxarusPopupAttempts += 1; return { "
+        "closed: false, focus() {}, blur() {}, close() {}, postMessage() {}, "
+        "location: {}, document: { write() {}, close() {} } }; };"
+        if block_popups
+        else ""
+    )
+    return f"""(() => {{
+      if (!window.__oxarusBlobPlaylists) {{
+        Object.defineProperty(window, "__oxarusBlobPlaylists", {{ value: [] }});
+        const createObjectURL = URL.createObjectURL.bind(URL);
+        URL.createObjectURL = function (object) {{
+          const objectUrl = createObjectURL(object);
+          if (object instanceof Blob && object.size <= 2000000) {{
+            object.text().then((text) => {{
+              if (text.trimStart().startsWith("#EXTM3U")) {{
+                window.__oxarusBlobPlaylists.push({{ url: objectUrl, content: text }});
+              }}
+            }}).catch(() => {{}});
+          }}
+          return objectUrl;
+        }};
+      }}
+      window.__oxarusBlobHookInstalled = true;
+      {block_popup_script}
+      {"window.__oxarusPopupHookInstalled = true;" if block_popups else ""}
+    }})();"""
+
+
+_ANTI_DEVTOOLS_SCRIPT_RE = re.compile(
+    r"disable-devtool|devtools?-detect", re.IGNORECASE
+)
+_DEBUGGER_STATEMENT_RE = re.compile(r"(?<![.\w$])debugger(?![\w$])(?!\s*:)")
+_NONTO_AD_DOMAINS = frozenset(
+    {"intelligenceadx.com", "adsco.re", "rowdymudwort.com", "llvpn.com", "histats.com"}
+)
+
+
+def _is_nontongo_ad_url(url: str) -> bool:
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        return False
+    if not host:
+        return False
+    host = host.lower().rstrip(".")
+    return any(host == domain or host.endswith(f".{domain}") for domain in _NONTO_AD_DOMAINS)
+
+
+def _nontongo_launch_options() -> dict[str, Any]:
+    return {
+        "headless": True,
+        "channel": "chromium",
+        "args": ["--disable-blink-features=AutomationControlled"],
+        "ignore_default_args": ["--enable-automation"],
+    }
+
+
+def _nontongo_headless_context_options(user_agent: str) -> dict[str, Any]:
+    return {
+        "user_agent": user_agent.replace("HeadlessChrome", "Chrome"),
+        "viewport": {"width": 1366, "height": 650},
+        "screen": {"width": 1366, "height": 768},
+        "locale": "fr-FR",
+        "timezone_id": "Europe/Paris",
+    }
+
+
+def _is_nontongo_antidevtools_script(url: str) -> bool:
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return False
+    return bool(_ANTI_DEVTOOLS_SCRIPT_RE.search(path))
+
+
+def _remove_debugger_statements(source: str) -> tuple[str, int]:
+    return _DEBUGGER_STATEMENT_RE.subn("void 0", source)
+
+
+def _nontongo_protection_init_script() -> str:
+    """Apply NontonGo-specific anti-debugging compatibility shims before page scripts."""
+    return r"""(() => {
+      const originalFunction = Function;
+      const cleanArguments = (args) => args.map((value) =>
+        typeof value === "string" ? value.replace(/\bdebugger\b/g, "void 0") : value);
+      const filteredFunction = new Proxy(originalFunction, {
+        apply: (target, thisArg, args) =>
+          Reflect.apply(target, thisArg, cleanArguments(args)),
+        construct: (target, args, newTarget) =>
+          Reflect.construct(target, cleanArguments(args), newTarget),
+      });
+      originalFunction.prototype.constructor = filteredFunction;
+      window.Function = filteredFunction;
+      const originalEval = window.eval;
+      window.eval = (code) => originalEval(cleanArguments([code])[0]);
+
+      window.addEventListener("keydown", (event) => {
+        const key = (event.key || "").toLowerCase();
+        const devtoolsShortcut = key === "f12" || key === "f8" ||
+          ((event.ctrlKey || event.metaKey) && (event.shiftKey || event.altKey) &&
+            ["i", "j", "c"].includes(key)) ||
+          ((event.ctrlKey || event.metaKey) && key === "u");
+        if (devtoolsShortcut) event.stopImmediatePropagation();
+      }, true);
+      window.addEventListener("contextmenu", (event) =>
+        event.stopImmediatePropagation(), true);
+
+      try {
+        Object.defineProperty(window, "outerWidth", {
+          configurable: true, get: () => window.innerWidth
+        });
+        Object.defineProperty(window, "outerHeight", {
+          configurable: true, get: () => window.innerHeight
+        });
+      } catch (_) {}
+
+      const noop = () => {};
+      for (const method of ["log", "table", "clear", "dir", "dirxml", "debug", "info", "trace"]) {
+        try {
+          Object.defineProperty(console, method, {
+            configurable: true, get: () => noop, set: () => {}
+          });
+        } catch (_) {}
+      }
+      window.close = noop;
+    })();"""
+
+
+def _nontongo_init_script(block_popups: bool) -> str:
+    return "\n".join(
+        (
+            _blob_capture_init_script(block_popups),
+            _nontongo_protection_init_script(),
+        )
+    )
 
 
 def _quality_for_height(height: int | None) -> str | None:
@@ -365,7 +637,7 @@ async def _fetch_hls_playlist(
 
 
 async def _validate_hls_candidate(
-    client: httpx.AsyncClient, candidate: dict[str, str], provider: str
+    client: httpx.AsyncClient, candidate: dict[str, Any], provider: str
 ) -> dict[str, Any] | None:
     """Return a usable master or media playlist for one captured candidate."""
     url = candidate["url"]
@@ -373,6 +645,25 @@ async def _validate_hls_candidate(
         return None
 
     content = candidate["content"]
+    if candidate.get("inline"):
+        base_url = candidate.get("base_url")
+        rejection_reason = None
+        if not isinstance(base_url, str) or not is_safe_hls_url(base_url):
+            rejection_reason = "unsafe_or_missing_base_url"
+        elif not is_hls_media_playlist(content):
+            rejection_reason = "not_a_media_playlist"
+        elif not _inline_playlist_links_safe(content, base_url):
+            rejection_reason = "no_segments_or_unsafe_segment_url"
+        if rejection_reason:
+            return None
+        return {
+            "playlist_url": url,
+            "playlist_content": content,
+            "playlist_base_url": base_url,
+            "content": content,
+            "quality": _detect_quality_hint(url, content),
+            "variants": [],
+        }
     if not _is_valid_hls_text(content):
         return None
 
@@ -442,19 +733,18 @@ async def _validate_hls_candidate(
 
 
 async def _select_playable_hls_candidate(
-    candidates: list[dict[str, str]], provider: str
+    candidates: list[dict[str, Any]], provider: str
 ) -> dict[str, Any]:
     """Select the first captured playlist with at least one working rendition."""
-    log.info(
-        "Validating captured HLS playlists provider=%s candidates=%d",
-        provider,
-        len(candidates),
-    )
     async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
-        for candidate in candidates:
+        ordered_candidates = sorted(
+            candidates, key=lambda candidate: not bool(candidate.get("inline"))
+        )
+        for candidate in ordered_candidates:
             selected = await _validate_hls_candidate(client, candidate, provider)
             if selected is not None:
                 return selected
+    log.error("No playable HLS candidate found provider=%s", provider)
     raise RuntimeError("Captured HLS playlists, but none had a reachable media rendition.")
 
 
@@ -524,12 +814,13 @@ async def _download_from_stream(
     master_content: str | None = None,
     requested_quality: str | None = None,
     requested_audio_group: str | None = None,
+    referer_url: str | None = None,
 ) -> str | None:
     """Download the requested quality exactly, or use automatic fallback when unset.
     Return the downloaded quality (e.g. "1080p") when known."""
     header_blobs = [
         (f"Referer: {ref}\r\n" if ref else "") + (f"Origin: {org}\r\n" if org else "")
-        for ref, org in hls_header_sets(target, provider)
+        for ref, org in hls_header_sets(target, provider, referer_url)
     ]
 
     candidates: list[tuple[int | None, str, str | None, str | None]] = []
@@ -591,10 +882,12 @@ async def extract_video_stream(
     audio_group: str | None = None,
 ) -> Path | str | dict:
     target_playlist_url: str | None = None
-    playlist_candidates: list[dict[str, str]] = []
+    playlist_candidates: list[dict[str, Any]] = []
     seen_playlist_urls: set[str] = set()
+    seen_blob_urls: set[str] = set()
     upstream_failures: set[tuple[str, int]] = set()
     first_candidate_at: float | None = None
+    is_nontongo = provider == "nontongo"
 
     content_type = "tv" if content_type in ("tv", "series", "show") else "movie"
     is_tv = content_type == "tv"
@@ -636,14 +929,40 @@ async def extract_video_stream(
     log.info("Starting provider capture provider=%s media_type=%s", provider, content_type)
 
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(
-            headless=True,
-            args=["--disable-blink-features=AutomationControlled"],
+        launch_options = (
+            _nontongo_launch_options()
+            if is_nontongo
+            else {
+                "headless": True,
+                "args": ["--disable-blink-features=AutomationControlled"],
+            }
         )
-        browser_context = await browser.new_context(
-            viewport={"width": 1280, "height": 720},
-            locale="fr-FR"
-        )
+        browser = await playwright.chromium.launch(**launch_options)
+        context_options = {
+            "viewport": {"width": 1280, "height": 720},
+            "locale": "fr-FR",
+        }
+        if is_nontongo:
+            context_options["service_workers"] = "block"
+            user_agent_page = await browser.new_page()
+            try:
+                browser_user_agent = await user_agent_page.evaluate(
+                    "navigator.userAgent"
+                )
+            finally:
+                await user_agent_page.close()
+            context_options.update(
+                _nontongo_headless_context_options(browser_user_agent)
+            )
+        browser_context = await browser.new_context(**context_options)
+        if is_nontongo:
+            await browser_context.add_init_script(
+                _nontongo_init_script(source.block_popups)
+            )
+        elif source.capture_blob_playlists or source.block_popups:
+            await browser_context.add_init_script(
+                _blob_capture_init_script(source.block_popups)
+            )
 
         dl_output_path: Path | None = None
         if not stream_only:
@@ -655,13 +974,63 @@ async def extract_video_stream(
             destination_dir.mkdir(parents=True, exist_ok=True)
             dl_output_path = destination_dir / _safe_component(output_filename, default_filename)
 
-        # 3. Bypass anti-debugging protections
-        async def bypass_anti_debugging(route):
-            await route.fulfill(status=200, content_type="application/javascript", body="/* neutralised */")
+        # NontonGo's anti-debugging scripts can redirect the player to about:blank.
+        if is_nontongo:
+            async def protect_nontongo_resources(route):
+                request = route.request
+                if _is_nontongo_ad_url(request.url):
+                    await route.abort()
+                    return
+                if request.resource_type not in ("document", "script"):
+                    await route.continue_()
+                    return
+                if (
+                    request.resource_type == "script"
+                    and _is_nontongo_antidevtools_script(request.url)
+                ):
+                    await route.abort()
+                    return
+                try:
+                    response = await route.fetch()
+                    body = await response.text()
+                except (PlaywrightError, UnicodeDecodeError):
+                    await route.continue_()
+                    return
 
-        await browser_context.route(re.compile(r".*disable-devtool.*\.js.*"), bypass_anti_debugging)
+                rewritten, removed = _remove_debugger_statements(body)
+                if not removed:
+                    await route.fulfill(response=response)
+                    return
 
-        # 4. Intercept network requests to capture the video stream
+                response_headers = {
+                    name: value
+                    for name, value in response.headers.items()
+                    if name.lower() not in (
+                        "content-length",
+                        "content-encoding",
+                        "transfer-encoding",
+                    )
+                }
+                await route.fulfill(
+                    status=response.status,
+                    headers=response_headers,
+                    body=rewritten,
+                )
+
+            await browser_context.route("**/*", protect_nontongo_resources)
+        else:
+            async def bypass_anti_debugging(route):
+                await route.fulfill(
+                    status=200,
+                    content_type="application/javascript",
+                    body="/* neutralised */",
+                )
+
+            await browser_context.route(
+                re.compile(r".*disable-devtool.*\.js.*"), bypass_anti_debugging
+            )
+
+        # Intercept network requests to capture the video stream
         marker_config = source.url_markers
         markers = (marker_config,) if isinstance(marker_config, str) else marker_config
 
@@ -670,6 +1039,9 @@ async def extract_video_stream(
             if is_tracking_request(response.url):
                 return
 
+            response_content_type = response.headers.get(
+                "content-type", ""
+            ).split(";", 1)[0].lower()
             marker_match = all(marker in response.url for marker in markers)
             if markers and not marker_match:
                 return
@@ -687,17 +1059,43 @@ async def extract_video_stream(
                             label,
                         )
                     return
-                if response.status != 200:
+                if response.status != 200 or len(playlist_candidates) >= 20:
                     return
-                if len(playlist_candidates) >= 20:
-                    return
+                if (
+                    is_nontongo
+                    and response.request.resource_type in ("fetch", "xhr")
+                    and "json" in response_content_type
+                ):
+                    raw_length = response.headers.get("content-length", "")
+                    try:
+                        json_body_is_small = int(raw_length) <= 2_000_000
+                    except ValueError:
+                        json_body_is_small = True
+                    if json_body_is_small:
+                        payload = await response.text()
+                        manifests = _extract_hls_manifests_from_json(payload)
+                        request_headers = {
+                            name.lower(): value
+                            for name, value in response.request.headers.items()
+                        }
+                        manifest_origin = request_headers.get("referer") or response.url
+                        for manifest in manifests:
+                            candidate = _inline_playlist_candidate(
+                                manifest, manifest_origin, "json"
+                            )
+                            if candidate is None or candidate["url"] in seen_playlist_urls:
+                                continue
+                            seen_playlist_urls.add(candidate["url"])
+                            playlist_candidates.append(candidate)
+                            if first_candidate_at is None:
+                                first_candidate_at = time.monotonic()
+                        if manifests:
+                            return
                 if not await _is_hls_playlist_response(response):
                     return
 
                 content = await response.text()
-                if not _is_valid_hls_text(content):
-                    return
-                if response.url in seen_playlist_urls:
+                if not _is_valid_hls_text(content) or response.url in seen_playlist_urls:
                     return
 
                 seen_playlist_urls.add(response.url)
@@ -722,23 +1120,63 @@ async def extract_video_stream(
 
         browser_context.on("response", intercept_network_response)
 
+        async def capture_inline_blob_playlists(page) -> None:
+            nonlocal first_candidate_at
+            for frame in page.frames:
+                try:
+                    frame_playlists = await frame.evaluate(
+                        "() => window.__oxarusBlobPlaylists || []"
+                    )
+                except PlaywrightError:
+                    continue
+                if not isinstance(frame_playlists, list):
+                    continue
+                for item in frame_playlists:
+                    if not isinstance(item, dict):
+                        continue
+                    blob_url = item.get("url")
+                    content = item.get("content")
+                    if not isinstance(blob_url, str) or blob_url in seen_blob_urls:
+                        continue
+                    seen_blob_urls.add(blob_url)
+                    try:
+                        candidate = _blob_playlist_candidate(
+                            blob_url, content if isinstance(content, str) else ""
+                        )
+                    except ValueError:
+                        continue
+                    if (
+                        candidate is None
+                        or candidate["url"] in seen_playlist_urls
+                        or len(playlist_candidates) >= 20
+                    ):
+                        continue
+                    seen_playlist_urls.add(candidate["url"])
+                    playlist_candidates.append(candidate)
+                    if first_candidate_at is None:
+                        first_candidate_at = time.monotonic()
+
         page = await browser_context.new_page()
-        # 5. Automatically close popup windows (advertising pop-ups)
+
         async def close_popup_tabs(new_page):
             try:
                 await new_page.close()
-            except PlaywrightError as exc:
-                log.warning(
-                    "Unable to close provider popup provider=%s error=%s",
-                    provider,
-                    _redact_urls(str(exc)),
-                )
+            except PlaywrightError:
+                pass
 
         browser_context.on("page", close_popup_tabs)
 
-        player_response = await page.goto(
-            video_player_url, wait_until="domcontentloaded"
-        )
+        try:
+            player_response = await page.goto(
+                video_player_url, wait_until="domcontentloaded"
+            )
+        except PlaywrightError as exc:
+            log.warning(
+                "Provider page navigation failed provider=%s error=%s",
+                provider,
+                _redact_urls(str(exc)),
+            )
+            raise
         if player_response is not None:
             log.info(
                 "Provider page response provider=%s status=%d resource=%s",
@@ -746,27 +1184,55 @@ async def extract_video_stream(
                 player_response.status,
                 _safe_url_label(video_player_url),
             )
-        await asyncio.sleep(2)
-        try:
-            await page.mouse.click(640, 360)
-        except PlaywrightError as exc:
-            log.warning(
-                "Provider player initialization failed provider=%s error=%s",
-                provider,
-                _redact_urls(str(exc)),
-            )
+        else:
+            log.warning("Provider page navigation returned no response provider=%s", provider)
+        if source.play_button_selector:
+            try:
+                click_error: PlaywrightError | None = None
+                for frame in page.frames:
+                    try:
+                        await frame.locator(source.play_button_selector).first.click(
+                            timeout=8000
+                        )
+                        break
+                    except PlaywrightError as exc:
+                        click_error = exc
+                else:
+                    raise click_error or RuntimeError(
+                        "Configured play button was not found"
+                    )
+            except PlaywrightError as exc:
+                log.warning(
+                    "Provider play button click failed provider=%s error=%s",
+                    provider,
+                    _redact_urls(str(exc)),
+                )
+                raise RuntimeError("Provider play button could not be clicked.") from exc
+        else:
+            await asyncio.sleep(2)
+            try:
+                await page.mouse.click(640, 360)
+            except PlaywrightError as exc:
+                log.warning(
+                    "Provider player initialization failed provider=%s error=%s",
+                    provider,
+                    _redact_urls(str(exc)),
+                )
 
         # Keep the page alive briefly after the first playlist so the site's
         # player can request an alternate master after its own CDN failures.
+        wait_started = time.monotonic()
+        grace_seconds = max(
+            0.0, min(float(cfg.get("hls_candidate_grace_seconds", 6)), 30.0)
+        )
         try:
-            wait_started = time.monotonic()
-            grace_seconds = max(
-                0.0, min(float(cfg.get("hls_candidate_grace_seconds", 6)), 30.0)
-            )
             while time.monotonic() - wait_started < 120:
+                if source.capture_blob_playlists:
+                    await capture_inline_blob_playlists(page)
+                now = time.monotonic()
                 if (
                     first_candidate_at is not None
-                    and time.monotonic() - first_candidate_at >= grace_seconds
+                    and now - first_candidate_at >= grace_seconds
                 ):
                     break
                 await asyncio.sleep(0.2)
@@ -775,6 +1241,9 @@ async def extract_video_stream(
             await browser.close()
 
     if not playlist_candidates:
+        log.error("No HLS playlist captured provider=%s", provider)
+        if is_nontongo:
+            raise RuntimeError("NontonGo did not expose a usable HLS playlist.")
         raise RuntimeError("Unable to retrieve the video stream link (M3U8).")
 
     selected_source: dict[str, Any] | None = None
@@ -795,14 +1264,42 @@ async def extract_video_stream(
         for candidate in playlist_candidates:
             if not is_safe_hls_url(candidate["url"]):
                 continue
+            inline_path: Path | None = None
+            target = candidate["url"]
             try:
+                if candidate.get("inline"):
+                    base_url = candidate.get("base_url")
+                    if (
+                        not isinstance(base_url, str)
+                        or not _inline_playlist_links_safe(
+                            candidate["content"], base_url
+                        )
+                    ):
+                        continue
+                    with tempfile.NamedTemporaryFile(
+                        mode="w",
+                        suffix=".m3u8",
+                        encoding="utf-8",
+                        delete=False,
+                    ) as playlist_file:
+                        playlist_file.write(
+                            _absolute_inline_playlist(candidate["content"], base_url)
+                        )
+                        inline_path = Path(playlist_file.name)
+                    target = str(inline_path)
+
                 downloaded_quality = await _download_from_stream(
-                    candidate["url"],
+                    target,
                     dl_output_path,
                     provider=provider,
                     master_content=candidate["content"],
                     requested_quality=quality,
                     requested_audio_group=audio_group,
+                    referer_url=(
+                        candidate.get("base_url")
+                        if candidate.get("inline")
+                        else None
+                    ),
                 )
                 target_playlist_url = candidate["url"]
                 quality_hint = downloaded_quality or _detect_quality_hint(
@@ -812,6 +1309,9 @@ async def extract_video_stream(
             except RuntimeError as exc:
                 last_error = exc
                 dl_output_path.unlink(missing_ok=True)
+            finally:
+                if inline_path is not None:
+                    inline_path.unlink(missing_ok=True)
         if target_playlist_url is None:
             if last_error is not None:
                 raise last_error
@@ -826,6 +1326,9 @@ async def extract_video_stream(
         "quality": quality_hint,
         "variants": selected_source.get("variants", []) if selected_source else [],
     }
+    if selected_source is not None and selected_source.get("playlist_content"):
+        result["playlist_content"] = selected_source["playlist_content"]
+        result["playlist_base_url"] = selected_source["playlist_base_url"]
     if dl_output_path is not None:
         result["dl_output_path"] = dl_output_path
     return result

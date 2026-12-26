@@ -28,22 +28,7 @@ def _mpeg_ts_packets(count=4):
     )
 
 
-class HlsDebugTests(unittest.TestCase):
-    def test_payload_classification_covers_playlists_errors_and_media(self):
-        transport_stream = b"\x47" + bytes(187) + b"\x47" + bytes(187)
-        cases = (
-            (b"#EXTM3U\n#EXTINF:6,\nsegment.ts", "hls-playlist"),
-            (b" <!DOCTYPE html><html></html>", "html"),
-            (b'{"error":"unavailable"}', "json"),
-            (b"\x00\x00\x00\x18ftypisom", "fragmented-mp4"),
-            (transport_stream, "mpeg-ts"),
-            (b"", "empty"),
-            (b"unrecognized", "other"),
-        )
-        for content, expected in cases:
-            with self.subTest(expected=expected):
-                self.assertEqual(server._hls_payload_kind(content), expected)
-
+class HlsProxyTests(unittest.TestCase):
     def test_jpeg_prefixed_mpeg_ts_extraction_requires_clean_packet_alignment(self):
         jpeg_prefix = _jpeg_prefix_with_embedded_eoi_marker()
         transport_stream = _mpeg_ts_packets()
@@ -52,7 +37,6 @@ class HlsDebugTests(unittest.TestCase):
         self.assertEqual(
             server._extract_jpeg_prefixed_mpeg_ts(wrapped), transport_stream
         )
-        self.assertEqual(server._hls_payload_kind(wrapped), "jpeg-prefixed-mpeg-ts")
         self.assertIsNone(server._extract_jpeg_prefixed_mpeg_ts(jpeg_prefix))
         self.assertIsNone(
             server._extract_jpeg_prefixed_mpeg_ts(jpeg_prefix + transport_stream[:-1])
@@ -123,9 +107,6 @@ class HlsDebugTests(unittest.TestCase):
             "host_header_index": {},
         }
         self.addCleanup(server.hls_sessions.pop, session_id, None)
-        old_debug = server.cfg.get("hls_debug", False)
-        server.cfg["hls_debug"] = True
-        self.addCleanup(server.cfg.__setitem__, "hls_debug", old_debug)
 
         class FakeAsyncClient:
             def __init__(self, *args, **kwargs):
@@ -152,7 +133,6 @@ class HlsDebugTests(unittest.TestCase):
         resource = server._encode_hls_resource(upstream_url)
         with (
             mock.patch.object(server.httpx, "AsyncClient", FakeAsyncClient),
-            self.assertLogs("nuvio-local", level="INFO") as captured,
             TestClient(server.app) as client,
         ):
             response = client.get(
@@ -165,80 +145,7 @@ class HlsDebugTests(unittest.TestCase):
         self.assertEqual(response.headers["content-type"], "video/mp2t")
         self.assertNotIn("accept-ranges", response.headers)
         self.assertNotIn("etag", response.headers)
-        diagnostic = "\n".join(captured.output)
-        self.assertIn("payload=jpeg-prefixed-mpeg-ts", diagnostic)
-        self.assertIn(f"wrapper_bytes={len(jpeg_prefix)}", diagnostic)
-        self.assertIn(f"media_bytes={len(transport_stream)}", diagnostic)
-        self.assertNotIn("opaque-signature", diagnostic)
 
-    def test_proxy_logs_sanitized_upstream_diagnostics_when_enabled(self):
-        session_id = "hls-debug-test"
-        upstream_url = "https://cdn.example/segment.ts?sig=secret-signature"
-        now = server.time.time()
-        server.hls_sessions[session_id] = {
-            "url": upstream_url,
-            "created": now,
-            "last_access": now,
-            "allowed_hosts": {"cdn.example"},
-            "header_sets": [("https://atlantic.bz/", "https://atlantic.bz")],
-            "host_header_index": {},
-        }
-        self.addCleanup(server.hls_sessions.pop, session_id, None)
-        old_debug = server.cfg.get("hls_debug", False)
-        server.cfg["hls_debug"] = True
-        self.addCleanup(server.cfg.__setitem__, "hls_debug", old_debug)
-        transport_stream = b"\x47" + bytes(187)
-
-        class FakeAsyncClient:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                return False
-
-            async def get(self, url, *, headers):
-                self.url = url
-                self.headers = headers
-                return server.httpx.Response(
-                    206,
-                    content=transport_stream,
-                    headers={
-                        "Content-Type": "video/mp2t",
-                        "Content-Range": "bytes 0-187/188",
-                    },
-                )
-
-        api_headers = {"x-api-key": server.cfg["api_key"]} if server.cfg["api_key"] else {}
-        resource = server._encode_hls_resource(upstream_url)
-        with (
-            mock.patch.object(server.httpx, "AsyncClient", FakeAsyncClient),
-            self.assertLogs("nuvio-local", level="INFO") as captured,
-            TestClient(server.app) as client,
-        ):
-            proxied = client.get(
-                f"/hls/{session_id}/{resource}",
-                headers={
-                    **api_headers,
-                    "Origin": "https://player.example:9443",
-                    "Range": "bytes=0-187",
-                },
-            )
-
-        self.assertEqual(proxied.status_code, 206)
-        self.assertEqual(proxied.content, transport_stream)
-        self.assertTrue(any("payload=mpeg-ts" in line for line in captured.output))
-        diagnostic = "\n".join(captured.output)
-        self.assertIn("cdn.example/resource", diagnostic)
-        self.assertIn("status=206", diagnostic)
-        self.assertIn("type=video/mp2t", diagnostic)
-        self.assertIn("bytes=188", diagnostic)
-        self.assertIn("origin=https://player.example", diagnostic)
-        self.assertIn("range=bytes=0-187", diagnostic)
-        self.assertNotIn("secret-signature", diagnostic)
-        self.assertNotIn("segment.ts", diagnostic)
 
 
 if __name__ == "__main__":

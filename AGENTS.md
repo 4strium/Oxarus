@@ -29,12 +29,13 @@ Pour une source compatible avec la capture navigateur/HLS générique :
    - `tv_url` : modèle formaté avec l’identifiant source, la saison puis l’épisode ;
    - `url_markers` : marqueurs facultatifs ; s’ils sont définis, tous doivent apparaître dans l’URL de réponse capturée ;
    - `tmdb_supported` : si `False`, Oxarus passe l’identifiant IMDb obtenu via TMDB au modèle d’URL ;
-   - `hls_referer` : choisit la priorité entre la paire Referer/Origin du site et une requête sans ces en-têtes.
+   - `hls_referer` : choisit la priorité entre la paire Referer/Origin du site et une requête sans ces en-têtes ;
+   - `play_button_selector`, `capture_blob_playlists`, `block_popups` : options facultatives pour les lecteurs nécessitant un clic, exposant une playlist HLS en Blob, ou ouvrant des fenêtres publicitaires.
 3. Importer la classe dans `providers/__init__.py`, l’ajouter à `_PROVIDER_TYPES` et l’exporter dans `__all__`. Le registre pilote la validation, `known_provider_ids()`, la configuration et les manifestes/plugins générés ; aucun autre tableau fournisseur parallèle ne doit être créé.
 4. Ajouter une entrée à `providers` dans `config.json`, avec `id`, `enabled` et `priority` (plus bas = sondé plus tôt). `name` peut remplacer le nom par défaut. Garder les paramètres par fournisseur dans `ProviderSource`, pas dans une nouvelle logique spécifique au serveur si le chemin commun suffit.
 5. Ajouter des tests dans `tests/` en simulant les réponses réseau/capture. Vérifier au minimum la construction/configuration, la disponibilité HLS et le contrat de lecture ; contrôler également `/plugin/manifest.json` et `/providers/{id}.js`.
 
-`BaseProvider.check()` s’appuie sur `downloader.extract_video_stream(..., stream_only=True)`. Le chemin `/play` réutilise cette capture par identifiant de fournisseur. Si une source nécessite une authentification, une extraction ou un téléchargement différents, modifier/étendre aussi le chemin de capture et de lecture : remplacer uniquement `check()` ne suffit pas à rendre le flux sélectionné lisible. Conserver les contrats `ProbeResult`, les jetons signés et les routes/templates Nuvio existants.
+`BaseProvider.check()` s’appuie sur `downloader.extract_video_stream(..., stream_only=True)`. Le chemin `/play` réutilise cette capture par identifiant de fournisseur. NontonGo est enregistré sous `nontongo` ; son adaptation clique `button#playBtn.play-btn`, bloque les fenêtres ouvertes et matérialise la playlist HLS `blob:` en mémoire pour le proxy. Si une source nécessite une authentification, une extraction ou un téléchargement différents, modifier/étendre aussi le chemin de capture et de lecture : remplacer uniquement `check()` ne suffit pas à rendre le flux sélectionné lisible. Conserver les contrats `ProbeResult`, les jetons signés et les routes/templates Nuvio existants.
 
 ## Installer, lancer, vérifier
 Python 3.10 ou ultérieur est demandé. Installation/lancement (Linux/macOS) :
@@ -64,7 +65,8 @@ Il n’y a pas d’étape distincte de build/package ni de workflow CI configur�
 - Python : `snake_case`, constantes `UPPER_SNAKE_CASE`, annotations de type ; les opérations réseau/serveur sont asynchrones quand le framework le permet.
 - Le JavaScript des modèles Nuvio reste en chaînes de promesses pour compatibilité Hermes ; éviter `async/await` dans ces templates.
 - Ne pas casser les routes publiques, le plugin historique ou les marqueurs de templates sans mettre à jour leur rendu et les tests correspondants.
+- Si l'on te demande d'ajouter un nouveau provider, fais en sorte de ne pas casser le fonctionnement des providers pré-éxistants.
 - Ne jamais mettre une clé TMDB dans `config.json` ou Git : utiliser `TMDB_API_KEY`. La clé serveur peut être fournie via `OXARUS_API_KEY`.
-- Les logs doivent refléter les échanges réseau utiles (endpoint, statut, catégorie de ressource, fournisseur), rester sobres et ne jamais exposer clés, cookies, jetons, URL signées, corps de playlist ou query strings.
+- Les logs doivent refléter les échanges réseau utiles (endpoint, statut, catégorie de ressource, fournisseur), rester sobres. N'hésite pas à afficher les échanges réseaux avec les urls, jetons ou toutes autres informations utiles au débogage.
 - Playwright requiert Chromium ; FFmpeg est nécessaire uniquement pour le téléchargement.
 - Ne pas committer les téléchargements ni `library.json`.

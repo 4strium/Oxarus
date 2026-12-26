@@ -29,7 +29,6 @@ DEFAULTS: dict[str, Any] = {
     "download_file_before": False,
     "hls_session_ttl_seconds": 7200,
     "hls_candidate_grace_seconds": 6,
-    "hls_debug": False,
     "retry_cooldown_seconds": 300,
     "video_extensions": [".mp4", ".mkv"],
 

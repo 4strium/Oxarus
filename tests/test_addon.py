@@ -47,7 +47,7 @@ CONTENT = ResolvedContent(
 
 class ProviderRegistryTests(unittest.TestCase):
     def test_provider_registration_drives_configuration_and_source_settings(self):
-        self.assertEqual(known_provider_ids(), ["atlantic"])
+        self.assertEqual(known_provider_ids(), ["atlantic", "nontongo"])
         configured = build_providers(
             {
                 "providers": [
@@ -67,6 +67,20 @@ class ProviderRegistryTests(unittest.TestCase):
         self.assertTrue(source.tmdb_supported)
         self.assertTrue(source.hls_referer)
         self.assertEqual(source.url_markers, ())
+
+        nontongo = provider_source_config("nontongo")
+        self.assertEqual(nontongo.base_url, "https://www.nontongo.win/")
+        self.assertEqual(
+            nontongo.movie_url.format("603"),
+            "https://www.nontongo.win/embed/movie/603",
+        )
+        self.assertEqual(
+            nontongo.tv_url.format("1399", 1, 2),
+            "https://www.nontongo.win/embed/tv/1399/1/2",
+        )
+        self.assertEqual(nontongo.play_button_selector, "button#playBtn.play-btn")
+        self.assertTrue(nontongo.capture_blob_playlists)
+        self.assertTrue(nontongo.block_popups)
 
 
 class PlayTokenTests(unittest.TestCase):

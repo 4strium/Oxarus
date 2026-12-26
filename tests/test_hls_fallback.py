@@ -76,6 +76,61 @@ class HlsFallbackTests(unittest.TestCase):
         self.assertEqual(variant["audio_default"], "YES")
         self.assertEqual(variant["audio_autoselect"], "YES")
 
+    def test_probe_hls_reuses_captured_variants_and_requested_selection(self):
+        master = "https://stream.example/master.m3u8?sig=master"
+        captured_variants = [
+            "malformed variant",
+            None,
+            {
+                "url": "https://cdn.example/high.m3u8?sig=high",
+                "quality": "1744p",
+                "height": 1744,
+                "bandwidth": 12_500_000,
+                "codecs": "hvc1.2.4.L153,ec-3",
+                "audio_group": "stereo",
+                "duration": 105,
+            },
+            {
+                "url": "https://cdn.example/low.m3u8?sig=low",
+                "quality": "872p",
+                "height": 872,
+                "bandwidth": 3_500_000,
+                "codecs": "avc1.64001f,mp4a.40.2",
+                "audio_group": "stereo",
+                "duration": 101,
+            },
+            {
+                "url": "https://cdn.example/low-surround.m3u8?sig=surround",
+                "quality": "872p",
+                "height": 872,
+                "bandwidth": 3_500_000,
+                "codecs": "avc1.64001f,mp4a.40.2",
+                "audio_group": "surround",
+                "duration": 101,
+            },
+        ]
+
+        with mock.patch.object(
+            server.httpx, "AsyncClient", side_effect=AssertionError("unexpected refetch")
+        ) as async_client:
+            info = asyncio.run(
+                server._probe_hls(
+                    master,
+                    provider="atlantic",
+                    captured_variants=captured_variants,
+                    selected_quality="872p",
+                    selected_audio_group="stereo",
+                )
+            )
+
+        async_client.assert_not_called()
+        self.assertEqual(info["quality"], "872p")
+        self.assertEqual(info["qualities"], ["1744p", "872p"])
+        self.assertEqual(info["video_codec"], "H.264")
+        self.assertEqual(info["audio"], ["AAC"])
+        self.assertEqual(info["bitrate"], "3.5 Mb/s")
+        self.assertEqual(info["duration"], 101)
+
     def test_uses_alternate_master_when_primary_variants_return_502(self):
         primary = "https://stream.example/helios/master.m3u8?sig=primary"
         primary_1080 = "https://cdn.example/primary-1080.m3u8?sig=one"

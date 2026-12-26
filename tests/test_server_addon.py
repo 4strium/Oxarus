@@ -509,6 +509,15 @@ class ServerAddonTests(unittest.TestCase):
             self.assertEqual(scraper["supportedTypes"], ["movie", "tv"])
             self.assertTrue(scraper["enabled"])
 
+    def test_plugin_uses_configured_name_for_disabled_provider(self):
+        providers = [
+            {"id": "vsembed", "name": "Configured Embed", "enabled": False}
+        ]
+        with mock.patch.dict(server.cfg, {"providers": providers}):
+            response = self.client.get("/providers/vsembed.js")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('"Configured Embed"', response.text)
+
     def test_provider_plugin_js_per_provider(self):
         for provider_id in ("atlantic", "vsembed"):
             r = self.client.get(f"/providers/{provider_id}.js")

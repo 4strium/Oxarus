@@ -1,18 +1,17 @@
 from __future__ import annotations
 
-from providers.base import ProbeResult, ResolvedContent, _extract_probe
+from providers.base import BaseProvider, ProviderSource
 
 
-class VsEmbedProvider:
+class VsEmbedProvider(BaseProvider):
     id = "vsembed"
     name = "VsEmbed"
-
-    def __init__(self, priority: int = 20, timeout_seconds: float = 60.0) -> None:
-        self.priority = priority
-        self.timeout_seconds = timeout_seconds
-
-    async def check(self, content: ResolvedContent) -> ProbeResult:
-        try:
-            return await _extract_probe(self.id, content)
-        except Exception as exc:  # noqa: BLE001 - probe failures mean "not available"
-            return ProbeResult(available=False, error=f"{type(exc).__name__}: {exc}")
+    default_priority = 20
+    source = ProviderSource(
+        base_url="https://vsembed.ru/",
+        movie_url="https://vsembed.ru/embed/movie/{}/",
+        tv_url="https://vsembed.ru/embed/tv/{}?season={}&episode={}",
+        url_markers=(".m3u8", "token="),
+        tmdb_supported=False,
+        hls_referer=False,
+    )

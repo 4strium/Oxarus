@@ -71,6 +71,12 @@ class HlsDebugTests(unittest.TestCase):
             ),
             "cdn.example/mp4-proxy",
         )
+        error = server._safe_error_message(
+            RuntimeError("request failed https://cdn.example/path/token?sig=private")
+        )
+        self.assertIn("cdn.example/resource", error)
+        self.assertNotIn("token", error)
+        self.assertNotIn("sig=", error)
 
     def test_access_log_filter_redacts_hls_resource_and_play_token(self):
         access_filter = server.SensitiveAccessLogFilter()

@@ -156,10 +156,62 @@ GET /api/providers/{provider}/availability?tmdb_id=...&type=movie|tv&season=...&
 ```
 
 That endpoint probes only the requested provider (HLS capture only, cached)
- and returns `{"provider", "name", "available", "streams"}`. Streams point at
- signed `/play/{mode}/{provider}/{token}` URLs, so capture or download starts
- only after the user selects a stream. The legacy polling plugin remains
- available at `/providers/localserver.js`.
+and returns `{"provider", "name", "available", "streams"}`. Streams point at
+signed `/play/{mode}/{provider}/{token}` URLs, so capture or download starts
+only after the user selects a stream. The legacy polling plugin remains
+available at `/providers/localserver.js`.
+
+## Adding a provider
+
+Providers that use Oxarus's standard browser-based HLS capture can be added
+without changing the Nuvio templates or API routes:
+
+1. Create `providers/<provider_id>.py`. Define a class inheriting from
+   `BaseProvider`, with a stable lowercase `id`, display `name`, optional
+   `default_priority`, and a `source` value:
+
+   ```python
+   from providers.base import BaseProvider, ProviderSource
+
+   class ExampleProvider(BaseProvider):
+       id = "example"
+       name = "Example"
+       default_priority = 30
+       source = ProviderSource(
+           base_url="https://provider.example/",
+           movie_url="https://provider.example/movie/{}",
+           tv_url="https://provider.example/show/{}/{}/{}",
+           url_markers=(),
+           tmdb_supported=True,
+           hls_referer=True,
+       )
+   ```
+
+   `movie_url` receives the source ID; `tv_url` receives the source ID, season,
+   and episode in that order. `tmdb_supported=False` makes Oxarus use the IMDb
+   ID resolved from TMDB. If `url_markers` is non-empty, every marker must occur
+   in a captured response URL. `hls_referer` controls whether the provider
+   Referer/Origin or a request without those headers is tried first.
+2. Import the class in `providers/__init__.py` and add it to `_PROVIDER_TYPES`.
+   This explicit registry drives `known_provider_ids()`, configuration,
+   provider validation, and the generated per-provider plugin manifest. Export
+   the class in `__all__` as well to keep the package API consistent.
+3. Add `{ "id": "example", "enabled": true, "priority": 30 }` to the
+   `providers` list in `config.json`. Lower priority numbers are checked first;
+   an optional `name` overrides the display name.
+4. Add or update tests under `tests/`. Stub browser/network calls where
+   possible, then run the test and lint commands below. Verify that
+   `/plugin/manifest.json` includes the provider, `/providers/example.js` is
+   generated, and a selection reaches the standard `/play/{mode}/...` route.
+
+`BaseProvider` uses `downloader.extract_video_stream(..., stream_only=True)` for
+availability checks, and playback uses that same downloader dispatch. This
+covers providers whose movie/episode page and HLS responses fit the shared
+`ProviderSource` settings. A provider needing a different login, extraction,
+or download flow also needs a provider-specific implementation in the capture
+and playback path; overriding only `check()` is not sufficient to make the
+selected stream playable. Keep the `ProbeResult` and `/play` token contracts,
+and avoid logging signed media URLs or request secrets.
 
 When using another device, make sure both devices are on the same reachable
 network and allow TCP port `9500` through the computer's firewall. Replace
@@ -244,28 +296,32 @@ Also check that Oxarus can write to the `downloads/` directory.
 ## Project files
 
 ```text
-config.json                    Server settings (providers, addon)
-server.py                      FastAPI server: manifest, /stream, /play, HLS proxy
-addon.py                       Addon logic: signed config/play tokens, probing, stream building
-providers/                     One module per provider (atlantic, vsembed)
-configuration.py               Config loading and defaults
-metadata.py                    TMDB lookups (by TMDB id and by IMDb id)
-downloader.py                  Browser-based stream capture
-provider/localserver.template.js  Generated legacy Nuvio provider template
-provider/provider.template.js     Generated per-provider Nuvio plugin template
-tests/                         Unit tests (stdlib unittest)
-downloads/                     Downloaded videos (created when needed)
-library.json                   Local index of downloaded videos
+config.json                       Server settings (providers, addon)
+server.py                         FastAPI routes, playback jobs, and HLS proxy
+addon.py                          Provider probing, stream metadata, signed tokens
+providers/base.py                 Provider contracts and shared HLS probe adapter
+providers/__init__.py              Explicit provider registry and configuration factory
+providers/<provider_id>.py         Provider metadata and source URL settings
+configuration.py                  Config loading, defaults, and environment overrides
+metadata.py                       TMDB lookups and request logging
+downloader.py                     Browser-based HLS capture and download handling
+provider/localserver.template.js   Generated legacy polling plugin
+provider/provider.template.js      Generated per-provider Nuvio plugin
+tests/                            Unit tests (stdlib unittest)
+downloads/                         Downloaded videos (created when needed)
+library.json                       Local index of downloaded videos
 ```
 
-## Tests
+## Development checks
 
 ```bash
 python -m unittest discover -s tests -v
+ruff check server.py configuration.py addon.py downloader.py metadata.py tests/ providers/
+python -m py_compile server.py configuration.py addon.py downloader.py metadata.py
 ```
 
-Tests stub the browser capture and TMDB calls, so they run without Chromium
-or a real API key.
+Tests stub browser capture and TMDB requests, so the suite runs without
+Chromium or a real API key. There is no separate build/package step.
 
 Do not commit real TMDB or API keys to Git. The TMDB key is
 `TMDB_API_KEY` (environment only); the server `api_key` can be set with

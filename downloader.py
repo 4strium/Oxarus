@@ -3,6 +3,7 @@ import base64
 import binascii
 import ipaddress
 import json
+import logging
 import re
 import time
 from pathlib import Path
@@ -15,6 +16,9 @@ from playwright.async_api import async_playwright
 
 from configuration import load_config
 from metadata import tmdb_lookup
+from providers import known_provider_ids, provider_source_config
+
+log = logging.getLogger(__name__)
 
 # Advertising and tracking domains to block
 ADS_AND_TRACKING_DOMAINS = [
@@ -22,23 +26,6 @@ ADS_AND_TRACKING_DOMAINS = [
     "google", "aidcgroup", "alilog", "gstatic", "googleapis", "click"
 ]
 
-STREAMING_PROVIDERS = {
-    "vsembed": {
-        "base_url": "https://vsembed.ru/",
-        "movie_url": "https://vsembed.ru/embed/movie/{}/",
-        "tv_url": "https://vsembed.ru/embed/tv/{}?season={}&episode={}",
-        "url_markers": [".m3u8", "token="],
-        "tmdb_supported": False,
-        "hls_referer": False,
-    },
-    "atlantic": {
-        "base_url": "https://atlantic.bz/",
-        "movie_url": "https://atlantic.bz/watch/{}",
-        "tv_url": "https://atlantic.bz/watch/{}/{}/{}",
-        "url_markers": [],
-        "tmdb_supported": True,
-    },
-}
 
 def is_tracking_request(url: str) -> bool:
     """Return whether the URL belongs to an advertising or tracking domain."""
@@ -108,12 +95,12 @@ def _hls_embedded_headers(url: str) -> dict[str, str]:
 
 
 def hls_header_sets(url: str, provider: str) -> list[tuple[str | None, str | None]]:
-    """Header sets (referer, origin) to try, in priority order.
+    """Build ordered Referer/Origin combinations for HLS requests.
 
-    The `m3u8-proxy` and `totallyacdn.cc` segments require the provider site
-    (atlantic.st) and return 403 with the `q` origin, while some direct CDNs
-    (e.g. neoncreek.top) require the `q` origin (movy.sx)."""
-    provider_base_url = STREAMING_PROVIDERS[provider]["base_url"]
+    Some CDNs require the provider site's origin; others reject foreign
+    Referer headers. Embedded headers are tried alongside these fallbacks."""
+    source = provider_source_config(provider)
+    provider_base_url = source.base_url
     sets: list[tuple[str | None, str | None]] = [
         (provider_base_url, provider_base_url.rstrip("/"))
     ]
@@ -128,9 +115,9 @@ def hls_header_sets(url: str, provider: str) -> list[tuple[str | None, str | Non
         if candidate not in sets:
             sets.append(candidate)
 
-    # (None, None) = no Referer/Origin. vsembed (fernandfeather.space) returns 403
-    # when a foreign Referer is present, while Atlantic requires its own.
-    if STREAMING_PROVIDERS[provider].get("hls_referer", True):
+    # A request without Referer/Origin is also a valid option. The source
+    # setting controls whether it is tried before or after site headers.
+    if source.hls_referer:
         sets.append((None, None))
     else:
         sets.insert(0, (None, None))
@@ -253,10 +240,17 @@ def is_hls_media_playlist(content: str) -> bool:
     )
 
 
+def _hls_playlist_duration(content: str) -> int | None:
+    durations = re.findall(r"#EXTINF:(\d+(?:\.\d+)?)", content)
+    return int(sum(map(float, durations))) if durations else None
+
+
 def _safe_url_label(url: str) -> str:
-    """Return a URL label suitable for logs without signed query parameters."""
+    """Return a resource label for logs without path tokens or query parameters."""
     parsed = urlsplit(url)
-    return f"{parsed.scheme}://{parsed.hostname or 'unknown'}{parsed.path}"
+    basename = parsed.path.rstrip("/").rsplit("/", 1)[-1].lower()
+    resource = "playlist" if basename.endswith((".m3u8", ".m3u")) else "resource"
+    return f"{parsed.hostname or 'unknown'}/{resource}"
 
 
 def _redact_urls(text: str) -> str:
@@ -292,11 +286,14 @@ async def _fetch_hls_playlist(
     client: httpx.AsyncClient,
     url: str,
     header_sets: list[tuple[str | None, str | None]],
+    provider: str = "unknown",
 ) -> httpx.Response:
     """Fetch a playlist, rotating headers on 403 and retrying transient failures once."""
     response: httpx.Response | None = None
+    attempts = 0
     for referer, origin in header_sets:
         for attempt in range(2):
+            attempts += 1
             try:
                 response = await client.get(
                     url,
@@ -308,10 +305,17 @@ async def _fetch_hls_playlist(
                     },
                     follow_redirects=True,
                 )
-            except httpx.HTTPError:
+            except httpx.HTTPError as exc:
                 if attempt == 0:
                     await asyncio.sleep(0.2)
                     continue
+                log.warning(
+                    "HLS playlist request failed provider=%s resource=%s attempts=%d error_type=%s",
+                    provider,
+                    _safe_url_label(url),
+                    attempts,
+                    type(exc).__name__,
+                )
                 raise
 
             if response.status_code == 403:
@@ -319,10 +323,35 @@ async def _fetch_hls_playlist(
             if response.status_code in (502, 503, 504) and attempt == 0:
                 await asyncio.sleep(0.2)
                 continue
+            level = logging.WARNING if response.status_code >= 400 else logging.INFO
+            log.log(
+                level,
+                "HLS playlist response provider=%s status=%d attempts=%d resource=%s",
+                provider,
+                response.status_code,
+                attempts,
+                _safe_url_label(str(getattr(response, "url", url))),
+            )
             return response
         if response is not None and response.status_code != 403:
+            level = logging.WARNING if response.status_code >= 400 else logging.INFO
+            log.log(
+                level,
+                "HLS playlist response provider=%s status=%d attempts=%d resource=%s",
+                provider,
+                response.status_code,
+                attempts,
+                _safe_url_label(str(getattr(response, "url", url))),
+            )
             return response
     assert response is not None
+    log.warning(
+        "HLS playlist response provider=%s status=%d attempts=%d resource=%s",
+        provider,
+        response.status_code,
+        attempts,
+        _safe_url_label(str(getattr(response, "url", url))),
+    )
     return response
 
 
@@ -341,7 +370,9 @@ async def _validate_hls_candidate(
     variants = hls_master_variants(content, url)
     if not variants:
         try:
-            response = await _fetch_hls_playlist(client, url, hls_header_sets(url, provider))
+            response = await _fetch_hls_playlist(
+                client, url, hls_header_sets(url, provider), provider
+            )
         except httpx.HTTPError:
             return None
         if response.is_success and is_hls_media_playlist(response.text):
@@ -358,7 +389,9 @@ async def _validate_hls_candidate(
         if not is_safe_hls_url(variant["url"]):
             continue
         try:
-            response = await _fetch_hls_playlist(client, variant["url"], header_sets)
+            response = await _fetch_hls_playlist(
+                client, variant["url"], header_sets, provider
+            )
         except httpx.HTTPError:
             continue
         if response.is_success and is_hls_media_playlist(response.text):
@@ -387,8 +420,9 @@ async def _validate_hls_candidate(
             "audio_characteristics": variant["audio_characteristics"],
             "audio_default": variant["audio_default"],
             "audio_autoselect": variant["audio_autoselect"],
+            "duration": _hls_playlist_duration(media_text),
         }
-        for variant, _ in working_variants
+        for variant, media_text in working_variants
     ]
     return {
         "playlist_url": url,
@@ -402,6 +436,11 @@ async def _select_playable_hls_candidate(
     candidates: list[dict[str, str]], provider: str
 ) -> dict[str, Any]:
     """Select the first captured playlist with at least one working rendition."""
+    log.info(
+        "Validating captured HLS playlists provider=%s candidates=%d",
+        provider,
+        len(candidates),
+    )
     async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
         for candidate in candidates:
             selected = await _validate_hls_candidate(client, candidate, provider)
@@ -441,11 +480,11 @@ async def _run_ffmpeg(
 
     ffmpeg_process = await asyncio.create_subprocess_exec(
         *ffmpeg_arguments,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
     )
 
-    # Continuously read FFmpeg's standard error output to display progress
+    # Keep the tail of FFmpeg diagnostics for actionable errors without flooding logs.
     assert ffmpeg_process.stderr is not None
     last_lines: list[str] = []
     while True:
@@ -456,8 +495,6 @@ async def _run_ffmpeg(
         output_text = _redact_urls(line.decode('utf-8', errors='replace').strip())
         if output_text:
             last_lines = (last_lines + [output_text])[-8:]
-        if "frame=" in output_text or "Error" in output_text:
-            print(f"\r[Download] {output_text}", end="", flush=True)
 
     await ffmpeg_process.wait()
 
@@ -469,8 +506,6 @@ async def _run_ffmpeg(
     if not output_path.is_file() or output_path.stat().st_size == 0:
         raise RuntimeError(f"FFmpeg did not create a valid video file: {output_path}")
 
-    output_path = output_path.resolve()
-    print(f"\n\n[✅ SUCCESS] File finalized and optimized: {output_path}")
 
 
 async def _download_from_stream(
@@ -517,15 +552,20 @@ async def _download_from_stream(
     last_error: RuntimeError | None = None
     for height, url, audio_url, _audio_group in candidates:
         label = _quality_for_height(height) or _detect_quality_hint(url) or "automatic quality"
-        print(f"\n[INFO] Download attempt ({label})...")
+        log.info("Download attempt provider=%s quality=%s", provider, label)
         for request_headers in header_blobs:
             try:
                 await _run_ffmpeg(url, audio_url, output_path, request_headers)
                 return _quality_for_height(height) or _detect_quality_hint(url)
-            except RuntimeError as e:
-                last_error = e
+            except RuntimeError as exc:
+                last_error = exc
+                log.warning(
+                    "Download attempt failed provider=%s quality=%s error=%s",
+                    provider,
+                    label,
+                    _redact_urls(str(exc)),
+                )
                 output_path.unlink(missing_ok=True)
-        print(f"\n[⚠️] Failed at {label}, trying the next quality...")
 
     assert last_error is not None
     raise last_error
@@ -544,19 +584,20 @@ async def extract_video_stream(
     target_playlist_url: str | None = None
     playlist_candidates: list[dict[str, str]] = []
     seen_playlist_urls: set[str] = set()
-    upstream_failures: dict[tuple[str, int], int] = {}
+    upstream_failures: set[tuple[str, int]] = set()
     first_candidate_at: float | None = None
 
     content_type = "tv" if content_type in ("tv", "series", "show") else "movie"
-    is_tv = content_type in ("tv", "series", "show")
+    is_tv = content_type == "tv"
 
-    if provider not in STREAMING_PROVIDERS:
+    if provider not in known_provider_ids():
         raise ValueError(f"Unsupported provider: {provider}")
+    source = provider_source_config(provider)
 
     cfg = load_config()
     tmdb_data = await tmdb_lookup(tmdb_id, content_type, cfg['tmdb_api_key'], cfg['tmdb_language'])
 
-    if STREAMING_PROVIDERS[provider]['tmdb_supported']:
+    if source.tmdb_supported:
         db_id = tmdb_id
     else:
         db_id = tmdb_data['imdb_id']
@@ -565,10 +606,10 @@ async def extract_video_stream(
     if is_tv:
         if season is None or episode is None:
             raise ValueError("Season and episode are required for a series.")
-        video_player_url = STREAMING_PROVIDERS[provider]['tv_url'].format(db_id, season, episode)
+        video_player_url = source.tv_url.format(db_id, season, episode)
         default_filename = f"{tmdb_data['title']} S{season:02d} E{episode:02d}.mp4"
     else:
-        video_player_url = STREAMING_PROVIDERS[provider]['movie_url'].format(db_id)
+        video_player_url = source.movie_url.format(db_id)
         default_filename = f"{tmdb_data['title']}.mp4"
 
     # Title/filename come from the TMDB lookup; quality is refined later
@@ -583,7 +624,7 @@ async def extract_video_stream(
 
     download_root = Path(output_dir) if output_dir is not None else Path(__file__).resolve().parent / "downloads"
 
-    print(f"Player URL: {video_player_url}")
+    log.info("Starting provider capture provider=%s media_type=%s", provider, content_type)
 
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(
@@ -595,7 +636,7 @@ async def extract_video_stream(
             locale="fr-FR"
         )
 
-        dl_output_path = Path("/")
+        dl_output_path: Path | None = None
         if not stream_only:
             media_folder = _safe_component(media_title, db_id)
             if is_tv:
@@ -617,7 +658,7 @@ async def extract_video_stream(
             if is_tracking_request(response.url):
                 return
 
-            markers = STREAMING_PROVIDERS[provider]["url_markers"]
+            markers = source.url_markers
             if markers and not all(marker in response.url for marker in markers):
                 return
 
@@ -625,12 +666,13 @@ async def extract_video_stream(
                 if response.status >= 500:
                     label = _safe_url_label(response.url)
                     key = (label, response.status)
-                    if key in upstream_failures:
-                        upstream_failures[key] += 1
-                    elif len(upstream_failures) < 20:
-                        upstream_failures[key] = 1
-                        print(
-                            f"[⚠️] HLS upstream returned HTTP {response.status}: {label}"
+                    if key not in upstream_failures and len(upstream_failures) < 20:
+                        upstream_failures.add(key)
+                        log.warning(
+                            "Provider HLS response provider=%s status=%d resource=%s",
+                            provider,
+                            response.status,
+                            label,
                         )
                     return
                 if response.status != 200 or len(playlist_candidates) >= 20:
@@ -648,14 +690,18 @@ async def extract_video_stream(
                     first_candidate_at = time.monotonic()
 
                 kind = "master" if "#EXT-X-STREAM-INF" in content else "media"
-                print(
-                    f"\n[🔥 SUCCESS] HLS {kind} playlist intercepted: "
-                    f"{_safe_url_label(response.url)}"
+                log.info(
+                    "Provider HLS playlist captured provider=%s status=%d kind=%s resource=%s",
+                    provider,
+                    response.status,
+                    kind,
+                    _safe_url_label(response.url),
                 )
-            except PlaywrightError as e:
-                print(
-                    f"[⚠️] Unable to analyze HLS response: "
-                    f"{type(e).__name__}: {_redact_urls(str(e))}"
+            except PlaywrightError as exc:
+                log.warning(
+                    "Unable to inspect provider response provider=%s error=%s",
+                    provider,
+                    _redact_urls(str(exc)),
                 )
 
         browser_context.on("response", intercept_network_response)
@@ -664,24 +710,39 @@ async def extract_video_stream(
 
         # 5. Automatically close popup windows (advertising pop-ups)
         async def close_popup_tabs(new_page):
-            print("\n[🛡️] Advertising popup blocked and closed automatically.")
             try:
                 await new_page.close()
             except PlaywrightError as exc:
-                print(f"[WARNING] Unable to close popup: {_redact_urls(str(exc))}")
+                log.warning(
+                    "Unable to close provider popup provider=%s error=%s",
+                    provider,
+                    _redact_urls(str(exc)),
+                )
 
         browser_context.on("page", close_popup_tabs)
 
-        print("Loading video player...")
-        await page.goto(video_player_url, wait_until="domcontentloaded")
+        player_response = await page.goto(
+            video_player_url, wait_until="domcontentloaded"
+        )
+        if player_response is not None:
+            log.info(
+                "Provider page response provider=%s status=%d resource=%s",
+                provider,
+                player_response.status,
+                _safe_url_label(video_player_url),
+            )
 
         # Initialize the player with a simulated click
         await asyncio.sleep(2)
         try:
             # Click the center of the display area (1280x720 viewport -> center 640x360)
             await page.mouse.click(640, 360)
-        except PlaywrightError as e:
-            print(f"[WARNING] Initialization click failed: {_redact_urls(str(e))}")
+        except PlaywrightError as exc:
+            log.warning(
+                "Provider player initialization failed provider=%s error=%s",
+                provider,
+                _redact_urls(str(exc)),
+            )
 
         # Keep the page alive briefly after the first playlist so the site's
         # player can request an alternate master after its own CDN failures.
@@ -697,8 +758,6 @@ async def extract_video_stream(
                 ):
                     break
                 await asyncio.sleep(0.2)
-        except (KeyboardInterrupt, asyncio.CancelledError):
-            print("\n[INFO] Operation cancelled by user.")
         finally:
             await browser_context.close()
             await browser.close()
@@ -710,9 +769,16 @@ async def extract_video_stream(
     if stream_only:
         selected_source = await _select_playable_hls_candidate(playlist_candidates, provider)
         target_playlist_url = selected_source["playlist_url"]
+        log.info(
+            "Provider HLS probe complete provider=%s variants=%d selected_quality=%s",
+            provider,
+            len(selected_source.get("variants", [])),
+            selected_source.get("quality") or "unknown",
+        )
         quality_hint = selected_source["quality"] or quality_hint
     else:
-        print(f"[INFO] Downloading file: {dl_output_path}")
+        assert dl_output_path is not None
+        log.info("Starting download provider=%s output=%s", provider, dl_output_path)
         last_error: RuntimeError | None = None
         for candidate in playlist_candidates:
             if not is_safe_hls_url(candidate["url"]):
@@ -740,18 +806,14 @@ async def extract_video_stream(
             raise RuntimeError("No captured HLS playlist could be downloaded.")
 
     assert target_playlist_url is not None
-    return {
+    result = {
         "playlist_url": target_playlist_url,
         "provider": provider.upper(),
         "filename": _safe_component(output_filename, default_filename),
         "title": media_title,
         "quality": quality_hint,
         "variants": selected_source.get("variants", []) if selected_source else [],
-        "dl_output_path": dl_output_path,
     }
-
-
-# --- Usage examples ---
-if __name__ == "__main__":
-    # Example 1: download a movie (default)
-    print(asyncio.run(extract_video_stream(tmdb_id="1667", content_type="tv", stream_only=True, provider="atlantic", season=52, episode=4)))
+    if dl_output_path is not None:
+        result["dl_output_path"] = dl_output_path
+    return result

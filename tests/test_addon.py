@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import addon
+from providers import build_providers, known_provider_ids, provider_source_config
 from providers.base import ProbeResult, ResolvedContent
 
 
@@ -42,6 +43,31 @@ class StubProvider:
 CONTENT = ResolvedContent(
     tmdb_id="603", imdb_id="tt0133093", title="The Matrix", media_type="movie"
 )
+
+
+class ProviderRegistryTests(unittest.TestCase):
+    def test_provider_registration_drives_configuration_and_source_settings(self):
+        self.assertEqual(known_provider_ids(), ["atlantic", "vsembed"])
+        configured = build_providers(
+            {
+                "providers": [
+                    {"id": "vsembed", "name": "Embed", "priority": 5},
+                    {"id": "unknown", "enabled": True},
+                    {"id": "vsembed", "priority": 1},
+                    {"id": "atlantic", "priority": "invalid"},
+                ],
+                "addon": {"provider_timeout_seconds": 12},
+            }
+        )
+
+        self.assertEqual([provider.id for provider in configured], ["vsembed", "atlantic"])
+        self.assertEqual([provider.priority for provider in configured], [5, 10])
+        self.assertEqual([provider.name for provider in configured], ["Embed", "Atlantic"])
+        self.assertEqual([provider.timeout_seconds for provider in configured], [12, 12])
+        source = provider_source_config("vsembed")
+        self.assertFalse(source.tmdb_supported)
+        self.assertFalse(source.hls_referer)
+        self.assertEqual(source.url_markers, (".m3u8", "token="))
 
 
 class ConfigCodecTests(unittest.TestCase):

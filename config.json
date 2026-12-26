@@ -2,9 +2,7 @@
   "host": "0.0.0.0",
   "port": 9500,
   "public_url": "",
-  "cors_origins": [
-    "*"
-  ],
+  "cors_origins": ["*"],
   "api_key": "",
   "stream_provider": "atlantic",
   "providers": [
@@ -33,22 +31,12 @@
   "hls_session_ttl_seconds": 7200,
   "hls_candidate_grace_seconds": 6,
   "hls_debug": true,
-  "retry_cooldown_seconds": 300,
-  "video_extensions": [
-    ".mp4",
-    ".mkv"
-  ],
-  "manifest_format": "addon",
+  "video_extensions": [".mp4", ".mkv"],
   "provider": {
-    "id": "local-server",
     "name": "Oxarus",
-    "description": "Streams HLS and files from the Oxarus server.",
     "version": "1.0.0",
     "author": "4strium",
-    "content_language": [
-      "fr",
-      "en"
-    ],
+    "content_language": ["fr", "en"],
     "wait_seconds": 0,
     "poll_seconds": 20
   }

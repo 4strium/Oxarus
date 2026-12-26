@@ -32,7 +32,7 @@ DEFAULTS: dict[str, Any] = {
     "hls_debug": False,
     "retry_cooldown_seconds": 300,
     "video_extensions": [".mp4", ".mkv"],
-    "manifest_format": "addon",
+
     "stream_provider": "atlantic",
     "providers": [
         {"id": "atlantic", "name": "Atlantic", "enabled": True, "priority": 10},

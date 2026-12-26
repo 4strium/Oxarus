@@ -61,21 +61,21 @@ from downloader import (
     is_safe_hls_url,
 )
 from metadata import tmdb_lookup, tmdb_lookup_by_imdb
-from providers import build_providers, known_provider_ids
+from providers import build_providers, known_provider_ids, provider_name
 from providers.base import ResolvedContent
 
 cfg = load_config()
-# Backward compatibility: use the legacy key when it is the only one available.
-if "download_file_before" not in cfg:
-    cfg["download_file_before"] = bool(cfg.get("download_file", False))
+
 os.chdir(BASE_DIR)  # Relative paths start from the project directory
 
 DOWNLOAD_DIR = (BASE_DIR / cfg["download_dir"]).resolve()
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 VIDEO_EXTS = {e.lower() for e in cfg["video_extensions"]}
-PARTIAL_SUFFIXES = {".part", ".tmp", ".crdownload", ".download", ".aria2", ".ytdl"}
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
 # Avoid recording expiring CDN signatures in routine HTTP logs.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("nuvio-local")
@@ -132,6 +132,14 @@ def _safe_upstream_label(url: str) -> str:
     else:
         resource = "resource"
     return f"{parsed.hostname or 'unknown'}/{resource}"
+
+
+def _safe_error_message(error: Exception) -> str:
+    return re.sub(
+        r"https?://\S+",
+        lambda match: _safe_upstream_label(match.group(0)),
+        str(error),
+    )
 
 
 def _safe_content_type(value: str) -> str:
@@ -333,8 +341,7 @@ def _run_download(
         "output_dir": DOWNLOAD_DIR,
         "stream_only": stream_only,
     }
-    if ctype == "tv":
-        kwargs.update(season=season, episode=episode)
+
     if quality is not None:
         kwargs["quality"] = quality
         kwargs["audio_group"] = audio_group
@@ -345,7 +352,7 @@ def _run_download(
 
 
 def _is_video(p: Path) -> bool:
-    return p.suffix.lower() in VIDEO_EXTS and p.suffix.lower() not in PARTIAL_SUFFIXES
+    return p.suffix.lower() in VIDEO_EXTS
 
 
 def snapshot_downloads() -> dict[str, tuple[int, float]]:
@@ -484,18 +491,32 @@ def _same_site(host_a: str, host_b: str) -> bool:
 
 
 async def _fetch_hls_playlist(
-    client: httpx.AsyncClient, url: str, header_sets: list[tuple[str | None, str | None]]
+    client: httpx.AsyncClient,
+    url: str,
+    header_sets: list[tuple[str | None, str | None]],
+    provider: str = "unknown",
 ) -> httpx.Response:
     """GET with successive referer/origin sets while the server returns 403.
     Follow redirects (the m3u8 proxy may return 307)."""
     response: httpx.Response | None = None
+    attempts = 0
     for referer, origin in header_sets:
+        attempts += 1
         response = await client.get(
             url, headers=_hls_request_headers(referer, origin), follow_redirects=True
         )
         if response.status_code != 403:
             break
     assert response is not None
+    level = logging.WARNING if response.status_code >= 400 else logging.INFO
+    log.log(
+        level,
+        "HLS probe response provider=%s status=%d attempts=%d resource=%s",
+        provider,
+        response.status_code,
+        attempts,
+        _safe_upstream_label(str(getattr(response, "url", url))),
+    )
     return response
 
 
@@ -525,8 +546,15 @@ def _hls_codec_labels(codecs: str) -> tuple[str | None, list[str]]:
     return video, list(dict.fromkeys(audio))
 
 
-async def _probe_hls(playlist_url: str, provider: str | None = None) -> dict[str, Any]:
-    """Validate an HLS playlist and retain its reachable master variants."""
+async def _probe_hls(
+    playlist_url: str,
+    provider: str | None = None,
+    *,
+    captured_variants: list[dict[str, Any]] | None = None,
+    selected_quality: str | None = None,
+    selected_audio_group: str | None = None,
+) -> dict[str, Any]:
+    """Summarize validated HLS variants, fetching them only for legacy callers."""
     info: dict[str, Any] = {
         "quality": detect_hls_quality(playlist_url),
         "_source_url": playlist_url,
@@ -534,87 +562,161 @@ async def _probe_hls(playlist_url: str, provider: str | None = None) -> dict[str
     }
     provider_id = provider or cfg.get("stream_provider", "atlantic")
     header_sets = hls_header_sets(playlist_url, provider_id)
-    selected_variant: dict | None = None
+    selected_variant: dict[str, Any] | None = None
     media_text = ""
-    try:
-        async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
-            master = await _fetch_hls_playlist(client, playlist_url, header_sets)
-            if not master.is_success or not master.text.lstrip("\ufeff \t\r\n").startswith("#EXTM3U"):
-                raise RuntimeError(
-                    f"HLS master is not available (HTTP {master.status_code})."
+
+    quality_variants: list[dict[str, Any]] = []
+    for variant in captured_variants or []:
+        if not isinstance(variant, dict):
+            continue
+        url = variant.get("url")
+        if not isinstance(url, str) or not is_safe_hls_url(url):
+            continue
+        height = variant.get("height")
+        quality = variant.get("quality")
+        if not isinstance(quality, str) or not quality:
+            quality = (
+                "4K" if isinstance(height, int) and height >= 2160 else f"{height}p"
+                if isinstance(height, int) and height > 0
+                else detect_hls_quality(url) or "Auto"
+            )
+        quality_variants.append({**variant, "quality": quality})
+
+    if quality_variants:
+        quality_variants.sort(
+            key=lambda item: (
+                item.get("height") or 0,
+                item.get("bandwidth") or 0,
+            ),
+            reverse=True,
+        )
+        info["variants"] = quality_variants
+        info["qualities"] = list(dict.fromkeys(
+            item["quality"] for item in quality_variants
+        ))
+        selected_variant = next(
+            (
+                item
+                for item in quality_variants
+                if item["quality"] == selected_quality
+                and (
+                    selected_audio_group is None
+                    or item.get("audio_group") == selected_audio_group
                 )
-            text = master.text
-            info["quality"] = detect_hls_quality(playlist_url, text)
-            variants = hls_master_variants(text, playlist_url)
+            ),
+            None,
+        )
+        if selected_variant is None and selected_quality:
+            selected_variant = next(
+                (item for item in quality_variants if item["quality"] == selected_quality),
+                None,
+            )
+        selected_variant = selected_variant or quality_variants[0]
+        info["quality"] = selected_variant["quality"]
+        video, audio = _hls_codec_labels(
+            selected_variant.get("codecs")
+            if isinstance(selected_variant.get("codecs"), str)
+            else ""
+        )
+        info["video_codec"] = video
+        info["audio"] = audio
+        bandwidth = selected_variant.get("bandwidth")
+        if isinstance(bandwidth, (int, float)) and bandwidth > 0:
+            info["bitrate"] = f"{bandwidth / 1_000_000:.1f} Mb/s"
+        duration = selected_variant.get("duration")
+        if isinstance(duration, (int, float)) and duration > 0:
+            info["duration"] = int(duration)
 
-            if variants:
-                working_variants: list[tuple[dict, str]] = []
-                for variant in variants:
-                    if not is_safe_hls_url(variant["url"]):
-                        continue
-                    try:
-                        media = await _fetch_hls_playlist(client, variant["url"], header_sets)
-                    except httpx.HTTPError:
-                        continue
-                    if media.is_success and is_hls_media_playlist(media.text):
-                        working_variants.append((variant, media.text))
-
-                if not working_variants:
-                    raise RuntimeError("HLS master has no reachable media variants.")
-
-                selected_variant, media_text = max(
-                    working_variants,
-                    key=lambda item: (
-                        item[0]["height"] or 0,
-                        item[0]["bandwidth"] or 0,
-                    ),
+    if selected_variant is None:
+        try:
+            async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
+                master = await _fetch_hls_playlist(
+                    client, playlist_url, header_sets, provider_id
                 )
-                quality_variants = []
-                for variant, _ in working_variants:
-                    height = variant["height"]
-                    quality = (
-                        "4K" if height >= 2160 else f"{height}p"
-                    ) if height else detect_hls_quality(variant["url"])
-                    quality_variants.append({
-                        "url": variant["url"],
-                        "quality": quality or "Auto",
-                        "height": height,
-                        "bandwidth": variant["bandwidth"],
-                        "codecs": variant["codecs"],
-                        "audio_group": variant["audio_group"],
-                        "audio_url": variant["audio_url"],
-                    })
-                info["variants"] = quality_variants
-                info["qualities"] = list(dict.fromkeys(
-                    item["quality"]
-                    for item in sorted(
-                        quality_variants,
-                        key=lambda item: item["height"] or 0,
-                        reverse=True,
+                if not master.is_success or not master.text.lstrip("\ufeff \t\r\n").startswith("#EXTM3U"):
+                    raise RuntimeError(
+                        f"HLS master is not available (HTTP {master.status_code})."
                     )
-                ))
-                info["quality"] = next(
-                    (item["quality"] for item in quality_variants if item["url"] == selected_variant["url"] and item["audio_group"] == selected_variant["audio_group"]),
-                    info["quality"],
-                )
-                video, audio = _hls_codec_labels(selected_variant["codecs"])
-                info["video_codec"] = video
-                info["audio"] = audio
-                if selected_variant["bandwidth"]:
-                    info["bitrate"] = f"{selected_variant['bandwidth'] / 1_000_000:.1f} Mb/s"
-            elif is_hls_media_playlist(text):
-                media_text = text
-            else:
-                raise RuntimeError("HLS playlist contains neither media segments nor variants.")
+                text = master.text
+                info["quality"] = detect_hls_quality(playlist_url, text)
+                variants = hls_master_variants(text, playlist_url)
 
-            durations = re.findall(r"#EXTINF:([\d.]+)", media_text)
-            if durations:
-                info["duration"] = int(sum(float(duration) for duration in durations))
-    except httpx.HTTPError:
-        raise RuntimeError("HLS playlist could not be reached during validation.") from None
+                if variants:
+                    working_variants: list[tuple[dict[str, Any], str]] = []
+                    for variant in variants:
+                        if not is_safe_hls_url(variant["url"]):
+                            continue
+                        try:
+                            media = await _fetch_hls_playlist(
+                                client, variant["url"], header_sets, provider_id
+                            )
+                        except httpx.HTTPError:
+                            continue
+                        if media.is_success and is_hls_media_playlist(media.text):
+                            working_variants.append((variant, media.text))
 
-    # Some providers omit CODECS in the master; ffprobe is optional enrichment,
-    # not the availability check (the media playlist was already validated).
+                    if not working_variants:
+                        raise RuntimeError("HLS master has no reachable media variants.")
+
+                    selected_variant, media_text = max(
+                        working_variants,
+                        key=lambda item: (
+                            item[0]["height"] or 0,
+                            item[0]["bandwidth"] or 0,
+                        ),
+                    )
+                    quality_variants = []
+                    for variant, rendition_text in working_variants:
+                        height = variant["height"]
+                        quality = (
+                            "4K" if height >= 2160 else f"{height}p"
+                        ) if height else detect_hls_quality(variant["url"])
+                        quality_variants.append({
+                            **variant,
+                            "quality": quality or "Auto",
+                            "duration": int(sum(
+                                float(value)
+                                for value in re.findall(
+                                    r"#EXTINF:([\d.]+)", rendition_text
+                                )
+                            )) or None,
+                        })
+                    info["variants"] = quality_variants
+                    info["qualities"] = list(dict.fromkeys(
+                        item["quality"]
+                        for item in sorted(
+                            quality_variants,
+                            key=lambda item: item["height"] or 0,
+                            reverse=True,
+                        )
+                    ))
+                    info["quality"] = next(
+                        (
+                            item["quality"]
+                            for item in quality_variants
+                            if item["url"] == selected_variant["url"]
+                            and item["audio_group"] == selected_variant["audio_group"]
+                        ),
+                        info["quality"],
+                    )
+                    video, audio = _hls_codec_labels(selected_variant["codecs"])
+                    info["video_codec"] = video
+                    info["audio"] = audio
+                    if selected_variant["bandwidth"]:
+                        info["bitrate"] = f"{selected_variant['bandwidth'] / 1_000_000:.1f} Mb/s"
+                elif is_hls_media_playlist(text):
+                    media_text = text
+                else:
+                    raise RuntimeError(
+                        "HLS playlist contains neither media segments nor variants."
+                    )
+
+                durations = re.findall(r"#EXTINF:([\d.]+)", media_text)
+                if durations:
+                    info["duration"] = int(sum(float(duration) for duration in durations))
+        except httpx.HTTPError:
+            raise RuntimeError("HLS playlist could not be reached during validation.") from None
+
     if not info.get("video_codec") and selected_variant:
         for referer, origin in header_sets:
             blob = (f"Referer: {referer}\r\n" if referer else "") + (
@@ -650,7 +752,12 @@ async def _run_job(
         job.status = "downloading"
         started = time.time()
         before = await asyncio.to_thread(snapshot_downloads)
-        log.info("▶️  Job %s : %s (%s)", job.mode, title, job.content_key)
+        log.info(
+            "Job started mode=%s provider=%s content=%s",
+            job.mode,
+            job.provider,
+            job.content_key,
+        )
         try:
             result = await asyncio.to_thread(
                 _run_download,
@@ -669,7 +776,23 @@ async def _run_job(
                 if not playlist_url:
                     raise RuntimeError("HLS capture finished without a playlist URL")
                 result_quality = result.get("quality") if isinstance(result, dict) else None
-                job.media = await _probe_hls(playlist_url, provider=job.provider)
+                raw_variants = result.get("variants") if isinstance(result, dict) else None
+                captured_variants = (
+                    [variant for variant in raw_variants if isinstance(variant, dict)]
+                    if isinstance(raw_variants, list)
+                    else None
+                )
+                job.media = await _probe_hls(
+                    playlist_url,
+                    provider=job.provider,
+                    captured_variants=captured_variants,
+                    selected_quality=(
+                        job.requested_quality if job.variant_selection else None
+                    ),
+                    selected_audio_group=(
+                        job.audio_group if job.variant_selection else None
+                    ),
+                )
                 job.source_url = job.media.pop("_source_url", playlist_url)
                 probed_quality = job.media.get("quality")
                 job.quality = (
@@ -688,7 +811,12 @@ async def _run_job(
                 if not job.filename:
                     job.filename = _stream_filename(title, ".m3u8")
                 job.status = "ready"
-                log.info("⚡ HLS stream ready: %s", title)
+                log.info(
+                    "HLS stream ready provider=%s content=%s quality=%s",
+                    job.provider,
+                    job.content_key,
+                    job.quality or "unknown",
+                )
                 return
 
             path = await asyncio.to_thread(locate_file, result, before, started)
@@ -704,11 +832,22 @@ async def _run_job(
             job.filename = result_filename if isinstance(result_filename, str) and result_filename.strip() else path.name
             job.quality = result_quality or detect_quality(path.name)
             job.status = "ready"
-            log.info("✅ File ready: %s -> %s", title, path)
-        except Exception as e:
+            log.info(
+                "Download ready provider=%s content=%s file=%s",
+                job.provider,
+                job.content_key,
+                path.name,
+            )
+        except Exception as exc:  # noqa: BLE001 - isolate background job failures
             job.status = "failed"
-            job.error = f"{type(e).__name__}: {e}"
-            log.exception("❌ Job %s failed for %s", job.mode, job.content_key)
+            job.error = f"{type(exc).__name__}: {_safe_error_message(exc)}"
+            log.error(
+                "Job failed mode=%s provider=%s content=%s error_type=%s",
+                job.mode,
+                job.provider,
+                job.content_key,
+                type(exc).__name__,
+            )
         finally:
             job.finished = time.time()
             job.event.set()
@@ -847,13 +986,13 @@ def probe_media(target: Path | str, input_args: list[str] | None = None) -> dict
         )
         data = json.loads(proc.stdout)
     except Exception as exc:  # noqa: BLE001
-        original_target = str(target)
-        target_text = original_target
-        if target_text.startswith(("http://", "https://")):
-            parsed = urlsplit(target_text)
-            target_text = f"{parsed.scheme}://{parsed.hostname or 'unknown'}{parsed.path}"
-        safe_error = str(exc).replace(original_target, target_text)
-        log.warning("ffprobe failed for %s: %s", target_text[:120], safe_error)
+        log.warning(
+            "Media probe failed resource=%s error_type=%s",
+            _safe_upstream_label(str(target))
+            if str(target).startswith(("http://", "https://"))
+            else Path(target).name,
+            type(exc).__name__,
+        )
         return {}
 
     streams = data.get("streams", [])
@@ -1326,6 +1465,18 @@ async def provider_js(request: Request):
     return Response(code, media_type="application/javascript; charset=utf-8")
 
 
+def _configured_provider_name(provider_id: str) -> str:
+    raw_providers = cfg.get("providers")
+    if isinstance(raw_providers, list):
+        for entry in raw_providers:
+            if not isinstance(entry, dict) or entry.get("id") != provider_id:
+                continue
+            name = entry.get("name")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+    return provider_name(provider_id) or provider_id
+
+
 def _render_provider_plugin(request: Request, provider_id: str) -> Response:
     """Generated per-provider Nuvio plugin (availability check only).
 
@@ -1336,13 +1487,13 @@ def _render_provider_plugin(request: Request, provider_id: str) -> Response:
     if provider_id not in known_provider_ids():
         raise HTTPException(404, "Unknown provider")
     names = {p.id: p.name for p in build_providers(cfg)}
-    names.setdefault(provider_id, provider_id)
+    name = names.get(provider_id) or _configured_provider_name(provider_id)
     code = PROVIDER_PLUGIN_TEMPLATE.read_text(encoding="utf-8")
     replacements = {
         "__BASE_URL__": json.dumps(base_url(request)),
         "__API_KEY__": json.dumps(cfg["api_key"]),
         "__PROVIDER_ID__": json.dumps(provider_id),
-        "__PROVIDER_NAME__": json.dumps(names.get(provider_id, provider_id)),
+        "__PROVIDER_NAME__": json.dumps(name),
         "__AVAILABILITY_ENDPOINT__": json.dumps(
             f"/api/providers/{provider_id}/availability"
         ),
@@ -1378,22 +1529,28 @@ probe_cache = addon_module.ProbeCache(
 
 
 def _provider_options() -> list[dict[str, Any]]:
-    names = {"atlantic": "Atlantic", "vsembed": "VsEmbed"}
+    known_ids = set(known_provider_ids())
     raw = cfg.get("providers")
     entries: list[dict[str, Any]] = []
     if isinstance(raw, list) and raw:
-        for entry in raw:
-            if isinstance(entry, dict) and isinstance(entry.get("id"), str):
-                entries.append(entry)
+        entries = [
+            entry
+            for entry in raw
+            if isinstance(entry, dict)
+            and isinstance(entry.get("id"), str)
+            and entry["id"] in known_ids
+        ]
     if not entries:
-        entries = [{"id": cfg.get("stream_provider", "atlantic"), "enabled": True}]
+        fallback = cfg.get("stream_provider", "atlantic")
+        if isinstance(fallback, str) and fallback in known_ids:
+            entries = [{"id": fallback, "enabled": True}]
     return [
         {
-            "id": e["id"],
-            "name": e.get("name") or names.get(e["id"], e["id"]),
-            "enabled": bool(e.get("enabled", True)),
+            "id": entry["id"],
+            "name": _configured_provider_name(entry["id"]),
+            "enabled": bool(entry.get("enabled", True)),
         }
-        for e in entries
+        for entry in entries
     ]
 
 
@@ -1410,7 +1567,7 @@ async def resolve_content(raw_id: str, media_type: str, season: int | None = Non
     if parsed is None:
         return None
     if not cfg.get("tmdb_api_key"):
-        log.warning("TMDB_API_KEY is not set; addon stream lookup unavailable")
+        log.warning("TMDB lookup unavailable: TMDB_API_KEY is not configured")
         return None
     kind, value = parsed
     try:
@@ -1419,8 +1576,13 @@ async def resolve_content(raw_id: str, media_type: str, season: int | None = Non
             return ResolvedContent(tmdb_id=meta["tmdb_id"], imdb_id=value, title=meta.get("title", value), media_type=normalized, season=season, episode=episode)
         meta = await tmdb_lookup(value, "tv" if normalized == "series" else "movie", cfg["tmdb_api_key"], cfg["tmdb_language"])
         return ResolvedContent(tmdb_id=value, imdb_id=meta.get("imdb_id", ""), title=meta.get("title", value), media_type=normalized, season=season, episode=episode)
-    except Exception as exc:  # noqa: BLE001 - unknown/malformed ID or TMDB failure: no streams, never a 500
-        log.info("Unable to resolve %s %s: %s", media_type, raw_id, exc)
+    except Exception as exc:  # noqa: BLE001 - invalid IDs and TMDB failures return no streams
+        log.warning(
+            "Content resolution failed media_type=%s content_id=%s error_type=%s",
+            normalized,
+            value,
+            type(exc).__name__,
+        )
         return None
 
 
@@ -2001,7 +2163,7 @@ async def hls(
             else _hls_payload_kind(upstream.content)
         )
         log.info(
-            "HLS debug upstream=%s status=%d type=%s bytes=%d payload=%s origin=%s range=%s",
+            "HLS proxy response upstream=%s status=%d type=%s bytes=%d payload=%s origin=%s range=%s",
             _safe_upstream_label(upstream_url),
             upstream.status_code,
             safe_content_type,
@@ -2053,7 +2215,7 @@ async def hls(
             response_headers.pop("etag", None)
             if cfg.get("hls_debug", False):
                 log.info(
-                    "HLS debug decoded upstream=%s wrapper_bytes=%d media_bytes=%d type=video/mp2t",
+                    "HLS proxy decoded upstream=%s wrapper_bytes=%d media_bytes=%d type=video/mp2t",
                     _safe_upstream_label(upstream_url),
                     len(upstream.content) - len(decoded_transport_stream),
                     len(decoded_transport_stream),
@@ -2188,8 +2350,7 @@ async def media(file_id: str, filename: str, request: Request):
 if __name__ == "__main__":
     ip = local_ip()
     shown = (cfg["public_url"] or f"http://{ip}:{cfg['port']}").rstrip("/")
-    print(f"🚀 Server started             : {shown}/")
-    print(f"📝 Manifest to add to Nuvio  : {shown}/manifest.json")
-    print(f"🧩 Plugin manifest (per provider): {shown}/plugin/manifest.json")
-    print(f"📂 Download directory         : {DOWNLOAD_DIR}\n")
+    log.info("Server listening at %s (bind=%s:%s)", shown, cfg["host"], cfg["port"])
+    log.info("Nuvio plugin manifest: %s/plugin/manifest.json", shown)
+    log.info("Download directory: %s", DOWNLOAD_DIR)
     uvicorn.run(app, host=cfg["host"], port=int(cfg["port"]), log_level="info")

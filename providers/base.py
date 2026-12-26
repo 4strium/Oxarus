@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, ClassVar, Protocol, runtime_checkable
 
 
 @dataclass
@@ -12,6 +12,16 @@ class ResolvedContent:
     media_type: str = "movie"  # "movie" | "series"
     season: int | None = None
     episode: int | None = None
+
+
+@dataclass(frozen=True)
+class ProviderSource:
+    base_url: str
+    movie_url: str
+    tv_url: str
+    url_markers: tuple[str, ...] = ()
+    tmdb_supported: bool = True
+    hls_referer: bool = True
 
 
 @dataclass
@@ -91,3 +101,27 @@ async def _extract_probe(provider_id: str, content: ResolvedContent) -> ProbeRes
     if isinstance(result, str) and result.startswith(("http://", "https://")):
         return ProbeResult(available=True, playlist_url=result)
     return ProbeResult(available=False, error="capture returned an unexpected result")
+
+
+class BaseProvider:
+    id: ClassVar[str]
+    name: ClassVar[str]
+    default_priority: ClassVar[int] = 50
+    source: ClassVar[ProviderSource]
+
+    def __init__(
+        self,
+        priority: int | None = None,
+        timeout_seconds: float = 60.0,
+        name: str | None = None,
+    ) -> None:
+        self.priority = self.default_priority if priority is None else priority
+        self.timeout_seconds = float(timeout_seconds)
+        self.name = (
+            name.strip()
+            if isinstance(name, str) and name.strip()
+            else type(self).name
+        )
+
+    async def check(self, content: ResolvedContent) -> ProbeResult:
+        return await _extract_probe(self.id, content)

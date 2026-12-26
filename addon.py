@@ -149,10 +149,8 @@ def encode_play_token(payload: Mapping[str, Any], secret: str) -> str:
     ):
         if key in payload and payload[key] is not None:
             data[key] = payload[key]
-    if data.get("provider") not in ("atlantic", "vsembed") and not isinstance(
-        data.get("provider"), str
-    ):
-        raise ValueError("play token requires a provider")
+    if not isinstance(data.get("provider"), str) or not data["provider"]:
+        raise ValueError("play token requires a provider id")
     if data.get("mode") not in ("hls", "download"):
         raise ValueError("play token requires mode hls|download")
     return _encode_signed(data, secret)
@@ -543,11 +541,17 @@ async def collect_streams(
         timeout = float(getattr(provider, "timeout_seconds", 60) or 60)
         key = probe_cache_key(provider.id, content)
         probe = cache.get(key)
+        cache_status = "hit" if probe is not None else "miss"
         if probe is None:
             try:
                 probe = await asyncio.wait_for(provider.check(content), timeout=timeout)
-            except Exception as exc:  # noqa: BLE001 - one provider's timeout/failure must not block the others
-                log.warning("Provider %s probe failed: %s", provider.id, exc)
+            except Exception as exc:  # noqa: BLE001 - one provider's failure must not block others
+                log.warning(
+                    "Provider probe failed provider=%s media_type=%s error_type=%s",
+                    provider.id,
+                    content.media_type,
+                    type(exc).__name__,
+                )
                 from providers.base import ProbeResult
 
                 probe = ProbeResult(
@@ -555,6 +559,14 @@ async def collect_streams(
                 )
             cache.put(key, probe)
         variants = _playable_variants(probe)
+        log.info(
+            "Provider availability provider=%s media_type=%s result=%s variants=%d cache=%s",
+            provider.id,
+            content.media_type,
+            "available" if getattr(probe, "available", False) else "unavailable",
+            len(variants),
+            cache_status,
+        )
         if variants:
             for variant in variants:
                 stream = build_pending_stream(

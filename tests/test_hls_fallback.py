@@ -1,0 +1,229 @@
+import asyncio
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import downloader
+import server
+
+
+class FakeResponse:
+    def __init__(self, status_code, text):
+        self.status_code = status_code
+        self.text = text
+        self.is_success = 200 <= status_code < 300
+
+
+class FakeAsyncClient:
+    def __init__(self, responses):
+        self.responses = responses
+        self.calls = []
+        self.request_headers = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def get(self, url, *, headers, follow_redirects):
+        self.calls.append(url)
+        self.request_headers.append(headers)
+        response = self.responses.get(url)
+        if isinstance(response, list):
+            response = response.pop(0) if len(response) > 1 else response[0]
+        if response is None:
+            return FakeResponse(404, "")
+        return response
+
+
+class HlsFallbackTests(unittest.TestCase):
+    def test_uses_alternate_master_when_primary_variants_return_502(self):
+        primary = "https://stream.example/helios/master.m3u8?sig=primary"
+        primary_1080 = "https://cdn.example/primary-1080.m3u8?sig=one"
+        primary_720 = "https://cdn.example/primary-720.m3u8?sig=two"
+        backup = "https://stream.example/nesterov/master.m3u8?sig=backup"
+        backup_1080 = "https://stream.example/nesterov/media.m3u8?p=2&sig=three"
+        backup_720 = "https://stream.example/nesterov/media.m3u8?p=1&sig=four"
+        primary_text = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n"
+            f"{primary_1080}\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\n"
+            f"{primary_720}\n"
+        )
+        backup_text = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=5000000,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080\n"
+            f"{backup_1080}\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=2500000,CODECS=\"avc1.64001f,mp4a.40.2\",RESOLUTION=1280x720\n"
+            f"{backup_720}\n"
+        )
+        media_text = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nsegment.ts\n"
+        client = FakeAsyncClient(
+            {
+                primary_1080: FakeResponse(502, ""),
+                primary_720: FakeResponse(502, ""),
+                backup_1080: FakeResponse(200, media_text),
+                backup_720: FakeResponse(200, media_text),
+            }
+        )
+        candidates = [
+            {"url": primary, "content": primary_text},
+            {"url": backup, "content": backup_text},
+        ]
+
+        with mock.patch.object(downloader.httpx, "AsyncClient", return_value=client):
+            selected = asyncio.run(
+                downloader._select_playable_hls_candidate(candidates, "atlantic")
+            )
+
+        self.assertEqual(selected["playlist_url"], backup)
+        self.assertEqual(selected["quality"], "1080p")
+        self.assertIn(primary_1080, client.calls)
+        self.assertIn(backup_1080, client.calls)
+
+    def test_locks_to_best_working_variant_if_master_has_failed_variants(self):
+        master = "https://stream.example/nesterov/master.m3u8?sig=master"
+        variant_1080 = "https://stream.example/nesterov/media.m3u8?p=2&sig=1080"
+        variant_720 = "https://stream.example/nesterov/media.m3u8?p=1&sig=720"
+        master_text = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n"
+            f"{variant_1080}\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\n"
+            f"{variant_720}\n"
+        )
+        media_text = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nsegment.ts\n"
+        client = FakeAsyncClient(
+            {
+                variant_1080: FakeResponse(502, ""),
+                variant_720: FakeResponse(200, media_text),
+            }
+        )
+
+        with mock.patch.object(downloader.httpx, "AsyncClient", return_value=client):
+            selected = asyncio.run(
+                downloader._select_playable_hls_candidate(
+                    [{"url": master, "content": master_text}], "atlantic"
+                )
+            )
+
+        self.assertEqual(selected["playlist_url"], variant_720)
+        self.assertEqual(selected["quality"], "720p")
+        self.assertEqual(selected["content"], media_text)
+
+    def test_fails_when_no_candidate_has_a_valid_media_playlist(self):
+        master = "https://stream.example/helios/master.m3u8?sig=master"
+        variant = "https://cdn.example/variant.m3u8?sig=variant"
+        master_text = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n"
+            f"{variant}\n"
+        )
+        client = FakeAsyncClient({variant: FakeResponse(502, "")})
+
+        with (
+            mock.patch.object(downloader.httpx, "AsyncClient", return_value=client),
+            self.assertRaisesRegex(RuntimeError, "none had a reachable media rendition"),
+        ):
+            asyncio.run(
+                downloader._select_playable_hls_candidate(
+                    [{"url": master, "content": master_text}], "atlantic"
+                )
+            )
+
+    def test_retries_transient_502_once_then_accepts_valid_playlist(self):
+        url = "https://stream.example/media.m3u8?sig=temporary"
+        media_text = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nsegment.ts\n"
+        client = FakeAsyncClient(
+            {url: [FakeResponse(502, ""), FakeResponse(200, media_text)]}
+        )
+
+        response = asyncio.run(
+            downloader._fetch_hls_playlist(client, url, [(None, None)])
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(client.calls, [url, url])
+
+    def test_rotates_request_headers_after_403(self):
+        url = "https://stream.example/media.m3u8?sig=header-check"
+        media_text = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nsegment.ts\n"
+        client = FakeAsyncClient(
+            {url: [FakeResponse(403, ""), FakeResponse(200, media_text)]}
+        )
+
+        response = asyncio.run(
+            downloader._fetch_hls_playlist(
+                client,
+                url,
+                [("https://atlantic.bz/", "https://atlantic.bz"), (None, None)],
+            )
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(client.request_headers[0]["Origin"], "https://atlantic.bz")
+        self.assertNotIn("Origin", client.request_headers[1])
+
+    def test_rejects_unsafe_candidate_urls(self):
+        self.assertFalse(downloader.is_safe_hls_url("http://stream.example/master.m3u8"))
+        self.assertFalse(downloader.is_safe_hls_url("https://localhost/master.m3u8"))
+        self.assertFalse(downloader.is_safe_hls_url("https://127.0.0.1/master.m3u8"))
+        self.assertTrue(downloader.is_safe_hls_url("https://stream.example/master.m3u8"))
+
+    def test_legacy_probe_selects_working_variant_instead_of_marking_bad_master_ready(self):
+        master = "https://stream.example/nesterov/master.m3u8?sig=master"
+        variant_1080 = "https://stream.example/nesterov/media.m3u8?p=2&sig=1080"
+        variant_720 = "https://stream.example/nesterov/media.m3u8?p=1&sig=720"
+        master_text = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=5000000,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080\n"
+            f"{variant_1080}\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=2500000,CODECS=\"avc1.64001f,mp4a.40.2\",RESOLUTION=1280x720\n"
+            f"{variant_720}\n"
+        )
+        media_text = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nsegment.ts\n"
+        client = FakeAsyncClient(
+            {
+                master: FakeResponse(200, master_text),
+                variant_1080: FakeResponse(502, ""),
+                variant_720: FakeResponse(200, media_text),
+            }
+        )
+
+        with mock.patch.object(server.httpx, "AsyncClient", return_value=client):
+            info = asyncio.run(server._probe_hls(master, provider="atlantic"))
+
+        self.assertEqual(info["_source_url"], variant_720)
+        self.assertEqual(info["quality"], "720p")
+        self.assertEqual(info["qualities"], ["720p"])
+        self.assertEqual(info["duration"], 6)
+
+    def test_legacy_probe_rejects_master_when_all_variants_fail(self):
+        master = "https://stream.example/helios/master.m3u8?sig=master"
+        variant = "https://cdn.example/variant.m3u8?sig=variant"
+        master_text = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n"
+            f"{variant}\n"
+        )
+        client = FakeAsyncClient(
+            {
+                master: FakeResponse(200, master_text),
+                variant: FakeResponse(502, ""),
+            }
+        )
+
+        with (
+            mock.patch.object(server.httpx, "AsyncClient", return_value=client),
+            self.assertRaisesRegex(RuntimeError, "no reachable media variants"),
+        ):
+            asyncio.run(server._probe_hls(master, provider="atlantic"))
+
+
+if __name__ == "__main__":
+    unittest.main()

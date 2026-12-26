@@ -1,10 +1,15 @@
 import asyncio
 import base64
+import binascii
+import ipaddress
 import json
 import re
+import time
 from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlsplit
 
+import httpx
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
 
 from configuration import load_config
@@ -75,7 +80,7 @@ async def _is_hls_playlist_response(response) -> bool:
         if int(headers.get("content-length", "0")) > 2_000_000:
             return False
         body = await response.body()
-    except Exception:
+    except PlaywrightError:
         return False
     return body.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"#EXTM3U")
 
@@ -93,7 +98,7 @@ def _hls_embedded_headers(url: str) -> dict[str, str]:
             k.lower(): v for k, v in headers.items()
             if isinstance(k, str) and isinstance(v, str) and v
         }
-    except Exception:
+    except (AttributeError, TypeError, ValueError, binascii.Error):
         return {}
 
 
@@ -201,7 +206,163 @@ def _hls_variant_candidates(
     return [
         (v["height"], v["url"], v["audio_url"])
         for v in hls_master_variants(master_text, master_url, max_height)
+        if is_safe_hls_url(v["url"])
     ]
+
+
+def _is_valid_hls_text(content: str) -> bool:
+    return content.lstrip("\ufeff \t\r\n").startswith("#EXTM3U")
+
+
+def is_hls_media_playlist(content: str) -> bool:
+    return _is_valid_hls_text(content) and any(
+        marker in content
+        for marker in ("#EXTINF:", "#EXT-X-TARGETDURATION:", "#EXT-X-PART:")
+    )
+
+
+def _safe_url_label(url: str) -> str:
+    """Return a URL label suitable for logs without signed query parameters."""
+    parsed = urlsplit(url)
+    return f"{parsed.scheme}://{parsed.hostname or 'unknown'}{parsed.path}"
+
+
+def _redact_urls(text: str) -> str:
+    return re.sub(
+        r"""https?://[^\s"'<>]+""",
+        lambda match: _safe_url_label(match.group(0)),
+        text,
+    )
+
+
+def is_safe_hls_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        return False
+    host = parsed.hostname.lower().rstrip(".")
+    if host == "localhost" or host.endswith((".localhost", ".local")):
+        return False
+    try:
+        if not ipaddress.ip_address(host).is_global:
+            return False
+    except ValueError:
+        pass
+    return True
+
+
+def _quality_for_height(height: int | None) -> str | None:
+    if height is None:
+        return None
+    return "4K" if height >= 2000 else f"{height}p"
+
+
+async def _fetch_hls_playlist(
+    client: httpx.AsyncClient,
+    url: str,
+    header_sets: list[tuple[str | None, str | None]],
+) -> httpx.Response:
+    """Fetch a playlist, rotating headers on 403 and retrying transient failures once."""
+    response: httpx.Response | None = None
+    for referer, origin in header_sets:
+        for attempt in range(2):
+            try:
+                response = await client.get(
+                    url,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0",
+                        "Accept": "*/*",
+                        **({"Referer": referer} if referer else {}),
+                        **({"Origin": origin} if origin else {}),
+                    },
+                    follow_redirects=True,
+                )
+            except httpx.HTTPError:
+                if attempt == 0:
+                    await asyncio.sleep(0.2)
+                    continue
+                raise
+
+            if response.status_code == 403:
+                break
+            if response.status_code in (502, 503, 504) and attempt == 0:
+                await asyncio.sleep(0.2)
+                continue
+            return response
+        if response is not None and response.status_code != 403:
+            return response
+    assert response is not None
+    return response
+
+
+async def _validate_hls_candidate(
+    client: httpx.AsyncClient, candidate: dict[str, str], provider: str
+) -> dict[str, str | None] | None:
+    """Return a usable master or media playlist for one captured candidate."""
+    url = candidate["url"]
+    if not is_safe_hls_url(url):
+        return None
+
+    content = candidate["content"]
+    if not _is_valid_hls_text(content):
+        return None
+
+    variants = hls_master_variants(content, url)
+    if not variants:
+        try:
+            response = await _fetch_hls_playlist(client, url, hls_header_sets(url, provider))
+        except httpx.HTTPError:
+            return None
+        if response.is_success and is_hls_media_playlist(response.text):
+            return {
+                "playlist_url": url,
+                "content": response.text,
+                "quality": _detect_quality_hint(url, response.text),
+            }
+        return None
+
+    working_variants: list[tuple[dict, str]] = []
+    header_sets = hls_header_sets(url, provider)
+    for variant in variants:
+        if not is_safe_hls_url(variant["url"]):
+            continue
+        try:
+            response = await _fetch_hls_playlist(client, variant["url"], header_sets)
+        except httpx.HTTPError:
+            continue
+        if response.is_success and is_hls_media_playlist(response.text):
+            working_variants.append((variant, response.text))
+
+    if not working_variants:
+        return None
+
+    best_variant, best_content = working_variants[0]
+    quality = _quality_for_height(best_variant["height"])
+    if len(working_variants) == len(variants):
+        return {
+            "playlist_url": url,
+            "content": content,
+            "quality": _detect_quality_hint(url, content) or quality,
+        }
+
+    # Do not expose variants already known to fail. A direct media playlist is
+    # safer than returning a master containing broken renditions.
+    return {
+        "playlist_url": best_variant["url"],
+        "content": best_content,
+        "quality": quality or _detect_quality_hint(best_variant["url"], best_content),
+    }
+
+
+async def _select_playable_hls_candidate(
+    candidates: list[dict[str, str]], provider: str
+) -> dict[str, str | None]:
+    """Select the first captured playlist with at least one working rendition."""
+    async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
+        for candidate in candidates:
+            selected = await _validate_hls_candidate(client, candidate, provider)
+            if selected is not None:
+                return selected
+    raise RuntimeError("Captured HLS playlists, but none had a reachable media rendition.")
 
 
 async def _run_ffmpeg(
@@ -247,7 +408,7 @@ async def _run_ffmpeg(
         if not line:
             break
 
-        output_text = line.decode('utf-8', errors='replace').strip()
+        output_text = _redact_urls(line.decode('utf-8', errors='replace').strip())
         if output_text:
             last_lines = (last_lines + [output_text])[-8:]
         if "frame=" in output_text or "Error" in output_text:
@@ -311,8 +472,11 @@ async def extract_video_stream(
     output_dir: str | Path | None = None,
     stream_only: bool = False,
 ) -> Path | str | dict:
-    target_playlist_url = None
-    master_content = ""
+    target_playlist_url: str | None = None
+    playlist_candidates: list[dict[str, str]] = []
+    seen_playlist_urls: set[str] = set()
+    upstream_failures: dict[tuple[str, int], int] = {}
+    first_candidate_at: float | None = None
 
     content_type = "tv" if content_type in ("tv", "series", "show") else "movie"
     is_tv = content_type in ("tv", "series", "show")
@@ -376,11 +540,8 @@ async def extract_video_stream(
 
         # 4. Intercept network requests to capture the video stream
         async def intercept_network_response(response):
-            nonlocal target_playlist_url, quality_hint, master_content
+            nonlocal first_candidate_at
             if is_tracking_request(response.url):
-                return
-
-            if target_playlist_url or response.status != 200:
                 return
 
             markers = STREAMING_PROVIDERS[provider]["url_markers"]
@@ -388,27 +549,41 @@ async def extract_video_stream(
                 return
 
             try:
+                if response.status >= 500:
+                    label = _safe_url_label(response.url)
+                    key = (label, response.status)
+                    if key in upstream_failures:
+                        upstream_failures[key] += 1
+                    elif len(upstream_failures) < 20:
+                        upstream_failures[key] = 1
+                        print(
+                            f"[⚠️] HLS upstream returned HTTP {response.status}: {label}"
+                        )
+                    return
+                if response.status != 200 or len(playlist_candidates) >= 20:
+                    return
                 if not await _is_hls_playlist_response(response):
                     return
 
-                # Read the body only to refine quality (optional).
-                content = ""
-                try:
-                    content = await response.text()
-                except Exception:
-                    pass
-
-                # Another response may have been validated while awaiting.
-                if target_playlist_url:
+                content = await response.text()
+                if not _is_valid_hls_text(content) or response.url in seen_playlist_urls:
                     return
 
-                target_playlist_url = response.url
-                master_content = content
-                quality_hint = _detect_quality_hint(response.url, content) or quality_hint
+                seen_playlist_urls.add(response.url)
+                playlist_candidates.append({"url": response.url, "content": content})
+                if first_candidate_at is None:
+                    first_candidate_at = time.monotonic()
+
                 kind = "master" if "#EXT-X-STREAM-INF" in content else "media"
-                print(f"\n[🔥 SUCCESS] HLS {kind} playlist intercepted: {response.url}")
-            except Exception as e:
-                print(f"[⚠️] Unable to analyze HLS response: {e}")
+                print(
+                    f"\n[🔥 SUCCESS] HLS {kind} playlist intercepted: "
+                    f"{_safe_url_label(response.url)}"
+                )
+            except PlaywrightError as e:
+                print(
+                    f"[⚠️] Unable to analyze HLS response: "
+                    f"{type(e).__name__}: {_redact_urls(str(e))}"
+                )
 
         browser_context.on("response", intercept_network_response)
 
@@ -419,8 +594,8 @@ async def extract_video_stream(
             print("\n[🛡️] Advertising popup blocked and closed automatically.")
             try:
                 await new_page.close()
-            except Exception:
-                pass
+            except PlaywrightError as exc:
+                print(f"[WARNING] Unable to close popup: {_redact_urls(str(exc))}")
 
         browser_context.on("page", close_popup_tabs)
 
@@ -432,34 +607,64 @@ async def extract_video_stream(
         try:
             # Click the center of the display area (1280x720 viewport -> center 640x360)
             await page.mouse.click(640, 360)
-        except Exception as e:
-            print(f"[WARNING] Initialization click failed: {e}")
+        except PlaywrightError as e:
+            print(f"[WARNING] Initialization click failed: {_redact_urls(str(e))}")
 
-        # 6. Actively wait for the stream URL to be captured
+        # Keep the page alive briefly after the first playlist so the site's
+        # player can request an alternate master after its own CDN failures.
         try:
-            for _ in range(120):  # Maximum wait time is 2 minutes
-                if target_playlist_url:
+            wait_started = time.monotonic()
+            grace_seconds = max(
+                0.0, min(float(cfg.get("hls_candidate_grace_seconds", 6)), 30.0)
+            )
+            while time.monotonic() - wait_started < 120:
+                if (
+                    first_candidate_at is not None
+                    and time.monotonic() - first_candidate_at >= grace_seconds
+                ):
                     break
-                await asyncio.sleep(1)
+                await asyncio.sleep(0.2)
         except (KeyboardInterrupt, asyncio.CancelledError):
             print("\n[INFO] Operation cancelled by user.")
         finally:
             await browser_context.close()
             await browser.close()
 
-    if not target_playlist_url:
+    if not playlist_candidates:
         raise RuntimeError("Unable to retrieve the video stream link (M3U8).")
 
-    if not stream_only:
+    selected_source: dict[str, str | None] | None = None
+    if stream_only:
+        selected_source = await _select_playable_hls_candidate(playlist_candidates, provider)
+        target_playlist_url = selected_source["playlist_url"]
+        quality_hint = selected_source["quality"] or quality_hint
+    else:
         print(f"[INFO] Downloading file: {dl_output_path}")
-        downloaded_quality = await _download_from_stream(
-            target_playlist_url,
-            dl_output_path,
-            provider=provider,
-            master_content=master_content,
-        )
-        quality_hint = downloaded_quality or quality_hint
+        last_error: RuntimeError | None = None
+        for candidate in playlist_candidates:
+            if not is_safe_hls_url(candidate["url"]):
+                continue
+            try:
+                downloaded_quality = await _download_from_stream(
+                    candidate["url"],
+                    dl_output_path,
+                    provider=provider,
+                    master_content=candidate["content"],
+                )
+                target_playlist_url = candidate["url"]
+                quality_hint = downloaded_quality or _detect_quality_hint(
+                    candidate["url"], candidate["content"]
+                ) or quality_hint
+                break
+            except RuntimeError as exc:
+                last_error = exc
+                dl_output_path.unlink(missing_ok=True)
+        if target_playlist_url is None:
+            if last_error is not None:
+                raise last_error
+            raise RuntimeError("No captured HLS playlist could be downloaded.")
 
+    assert target_playlist_url is not None
     return {
         "playlist_url": target_playlist_url,
         "provider": provider.upper(),

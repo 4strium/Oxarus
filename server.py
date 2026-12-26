@@ -54,7 +54,12 @@ from configuration import (
     PROVIDER_TEMPLATE,
     load_config,
 )
-from downloader import hls_header_sets, hls_master_variants
+from downloader import (
+    hls_header_sets,
+    hls_master_variants,
+    is_hls_media_playlist,
+    is_safe_hls_url,
+)
 from metadata import tmdb_lookup, tmdb_lookup_by_imdb
 from providers import build_providers, known_provider_ids
 from providers.base import ResolvedContent
@@ -74,6 +79,167 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 # Avoid recording expiring CDN signatures in routine HTTP logs.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("nuvio-local")
+
+
+def _safe_access_path(raw_path: str) -> str:
+    parts = urlsplit(raw_path)
+    path = parts.path
+    segments = path.split("/")
+    if len(segments) >= 4 and segments[1] == "hls":
+        path = f"/hls/{segments[2]}/<resource>"
+    elif len(segments) >= 5 and segments[1] == "play" and segments[2] in ("hls", "download"):
+        path = f"/play/{segments[2]}/{segments[3]}/<token>"
+    # These routes can contain signed playback tokens, opaque upstream URLs,
+    # or API keys. Keep the fact that a query exists, but never its values.
+    return f"{path}?query=<redacted>" if parts.query else path
+
+
+class SensitiveAccessLogFilter(logging.Filter):
+    """Hide signed playback and encoded upstream resource URLs in Uvicorn logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.name != "uvicorn.access" or not isinstance(record.args, tuple):
+            return True
+        args = list(record.args)
+        changed = False
+        for index, value in enumerate(args):
+            if not isinstance(value, str):
+                continue
+            if value.startswith(("/hls/", "/play/")):
+                args[index] = _safe_access_path(value)
+                changed = True
+                continue
+            request_line = re.fullmatch(r"(\S+) (\S+) (HTTP/\S+)", value)
+            if request_line and request_line.group(2).startswith(("/hls/", "/play/")):
+                args[index] = (
+                    f"{request_line.group(1)} "
+                    f"{_safe_access_path(request_line.group(2))} "
+                    f"{request_line.group(3)}"
+                )
+                changed = True
+        if changed:
+            record.args = tuple(args)
+        return True
+
+
+def _safe_upstream_label(url: str) -> str:
+    parsed = urlsplit(url)
+    basename = parsed.path.rstrip("/").rsplit("/", 1)[-1].lower()
+    if basename.endswith((".m3u8", ".m3u")):
+        resource = "playlist"
+    elif basename == "mp4-proxy":
+        resource = basename
+    else:
+        resource = "resource"
+    return f"{parsed.hostname or 'unknown'}/{resource}"
+
+
+def _safe_content_type(value: str) -> str:
+    media_type = value.split(";", 1)[0].strip().lower()
+    if re.fullmatch(r"[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+", media_type):
+        return media_type
+    return "unknown"
+
+
+def _jpeg_eoi_offset(content: bytes) -> int | None:
+    """Return the offset after JPEG EOI, parsing marker lengths to skip metadata."""
+    if not content.startswith(b"\xff\xd8"):
+        return None
+
+    position = 2
+    in_scan = False
+    while position < len(content):
+        if in_scan:
+            marker_start = content.find(b"\xff", position)
+            if marker_start < 0:
+                return None
+            marker_position = marker_start + 1
+            while marker_position < len(content) and content[marker_position] == 0xFF:
+                marker_position += 1
+            if marker_position >= len(content):
+                return None
+            marker = content[marker_position]
+            if marker == 0x00 or marker == 0x01 or 0xD0 <= marker <= 0xD7:
+                position = marker_position + 1
+                continue
+            if marker == 0xD9:
+                return marker_position + 1
+            position = marker_start
+            in_scan = False
+
+        if content[position] != 0xFF:
+            return None
+        while position < len(content) and content[position] == 0xFF:
+            position += 1
+        if position >= len(content):
+            return None
+        marker = content[position]
+        position += 1
+        if marker == 0xD9:
+            return position
+        if marker == 0xD8 or marker == 0x00:
+            return None
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            continue
+        if position + 2 > len(content):
+            return None
+        segment_length = int.from_bytes(content[position : position + 2], "big")
+        if segment_length < 2:
+            return None
+        segment_end = position + segment_length
+        if segment_end > len(content):
+            return None
+        position = segment_end
+        if marker == 0xDA:
+            in_scan = True
+    return None
+
+
+def _extract_jpeg_prefixed_mpeg_ts(content: bytes) -> bytes | None:
+    """Strip a valid JPEG prefix only when the remainder is aligned MPEG-TS."""
+    eoi_offset = _jpeg_eoi_offset(content)
+    if eoi_offset is None:
+        return None
+    transport_stream = content[eoi_offset:]
+    packet_size = 188
+    if len(transport_stream) < packet_size * 3 or len(transport_stream) % packet_size:
+        return None
+    for offset in range(0, len(transport_stream), packet_size):
+        packet = transport_stream[offset : offset + packet_size]
+        if packet[0] != 0x47 or (packet[3] & 0x30) == 0:
+            return None
+    return transport_stream
+
+
+def _hls_payload_kind(content: bytes) -> str:
+    if not content:
+        return "empty"
+    if content.startswith(b"\xff\xd8"):
+        return (
+            "jpeg-prefixed-mpeg-ts"
+            if _extract_jpeg_prefixed_mpeg_ts(content) is not None
+            else "jpeg"
+        )
+    sample = content[:512].lstrip().lower()
+    if sample.startswith(b"#extm3u"):
+        return "hls-playlist"
+    if sample.startswith((b"<!doctype html", b"<html")):
+        return "html"
+    if sample.startswith((b"{", b"[")):
+        return "json"
+    if any(marker in content[:64] for marker in (b"ftyp", b"styp", b"moof")):
+        return "fragmented-mp4"
+    if content.startswith(b"ID3"):
+        return "mpeg-ts-id3"
+    if (
+        len(content) >= 188
+        and content[0] == 0x47
+        and (len(content) < 376 or content[188] == 0x47)
+        and (len(content) < 564 or content[376] == 0x47)
+    ):
+        return "mpeg-ts"
+    return "other"
+
 
 # --------------------------------------------------------------------------- #
 # Library (persistent key -> file index)
@@ -340,52 +506,88 @@ def _hls_codec_labels(codecs: str) -> tuple[str | None, list[str]]:
 
 
 async def _probe_hls(playlist_url: str, provider: str | None = None) -> dict[str, Any]:
-    """Retrieve quality, codecs, bitrate, available qualities, and duration for an HLS stream."""
-    info: dict[str, Any] = {"quality": detect_hls_quality(playlist_url)}
-    variants: list[dict] = []
-    header_sets = hls_header_sets(playlist_url, provider or cfg.get("stream_provider", "atlantic"))
+    """Validate an HLS playlist and return its media details and playable URL."""
+    info: dict[str, Any] = {
+        "quality": detect_hls_quality(playlist_url),
+        "_source_url": playlist_url,
+    }
+    provider_id = provider or cfg.get("stream_provider", "atlantic")
+    header_sets = hls_header_sets(playlist_url, provider_id)
+    selected_variant: dict | None = None
+    media_text = ""
     try:
         async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
             master = await _fetch_hls_playlist(client, playlist_url, header_sets)
-            if not master.is_success:
-                return info
+            if not master.is_success or not master.text.lstrip("\ufeff \t\r\n").startswith("#EXTM3U"):
+                raise RuntimeError(
+                    f"HLS master is not available (HTTP {master.status_code})."
+                )
             text = master.text
             info["quality"] = detect_hls_quality(playlist_url, text)
-
-            media_text = text
             variants = hls_master_variants(text, playlist_url)
+
             if variants:
-                best = variants[0]
-                video, audio = _hls_codec_labels(best["codecs"])
+                working_variants: list[tuple[dict, str]] = []
+                for variant in variants:
+                    if not is_safe_hls_url(variant["url"]):
+                        continue
+                    try:
+                        media = await _fetch_hls_playlist(client, variant["url"], header_sets)
+                    except httpx.HTTPError:
+                        continue
+                    if media.is_success and is_hls_media_playlist(media.text):
+                        working_variants.append((variant, media.text))
+
+                if not working_variants:
+                    raise RuntimeError("HLS master has no reachable media variants.")
+
+                selected_variant, media_text = working_variants[0]
+                healthy_heights = sorted(
+                    {item[0]["height"] for item in working_variants if item[0]["height"]},
+                    reverse=True,
+                )
+                info["qualities"] = [
+                    "4K" if height >= 2000 else f"{height}p"
+                    for height in healthy_heights
+                ]
+                if len(working_variants) < len(variants):
+                    height = selected_variant["height"]
+                    info["_source_url"] = selected_variant["url"]
+                    info["quality"] = (
+                        ("4K" if height >= 2000 else f"{height}p")
+                        if height
+                        else detect_hls_quality(selected_variant["url"])
+                    )
+                video, audio = _hls_codec_labels(selected_variant["codecs"])
                 info["video_codec"] = video
                 info["audio"] = audio
-                if best["bandwidth"]:
-                    info["bitrate"] = f"{best['bandwidth'] / 1_000_000:.1f} Mb/s"
-                heights = sorted({v["height"] for v in variants if v["height"]}, reverse=True)
-                info["qualities"] = ["4K" if h >= 2000 else f"{h}p" for h in heights]
-                media = await _fetch_hls_playlist(client, best["url"], header_sets)
-                media_text = media.text if media.is_success else ""
+                if selected_variant["bandwidth"]:
+                    info["bitrate"] = f"{selected_variant['bandwidth'] / 1_000_000:.1f} Mb/s"
+            elif is_hls_media_playlist(text):
+                media_text = text
+            else:
+                raise RuntimeError("HLS playlist contains neither media segments nor variants.")
 
             durations = re.findall(r"#EXTINF:([\d.]+)", media_text)
             if durations:
-                info["duration"] = int(sum(float(d) for d in durations))
-    except httpx.HTTPError as exc:
-        log.warning("HLS information unavailable for %s: %s", playlist_url, exc)
+                info["duration"] = int(sum(float(duration) for duration in durations))
+    except httpx.HTTPError:
+        raise RuntimeError("HLS playlist could not be reached during validation.") from None
 
-    # Atlantic masters do not specify CODECS: let ffprobe read the init segment
-    # of the best variant to obtain audio/video codecs.
-    if not info.get("video_codec") and variants:
+    # Some providers omit CODECS in the master; ffprobe is optional enrichment,
+    # not the availability check (the media playlist was already validated).
+    if not info.get("video_codec") and selected_variant:
         for referer, origin in header_sets:
             blob = (f"Referer: {referer}\r\n" if referer else "") + (
                 f"Origin: {origin}\r\n" if origin else ""
             )
             probed = await asyncio.to_thread(
                 probe_media,
-                variants[0]["url"],
+                selected_variant["url"],
                 [
                     "-extension_picky", "0",
                     "-user_agent", _HLS_USER_AGENT,
-                    *(["-headers", blob] if blob else []),
+                    *( ["-headers", blob] if blob else []),
                 ],
             )
             if probed:
@@ -425,10 +627,15 @@ async def _run_job(
                 playlist_url = _extract_playlist_url(result)
                 if not playlist_url:
                     raise RuntimeError("HLS capture finished without a playlist URL")
-                job.source_url = playlist_url
                 result_quality = result.get("quality") if isinstance(result, dict) else None
                 job.media = await _probe_hls(playlist_url, provider=job.provider)
-                job.quality = result_quality or job.media["quality"]
+                job.source_url = job.media.pop("_source_url", playlist_url)
+                probed_quality = job.media.get("quality")
+                job.quality = (
+                    result_quality
+                    if result_quality and probed_quality in (None, "Auto", "Unknown")
+                    else probed_quality or result_quality
+                )
                 if isinstance(result, dict) and isinstance(result.get("filename"), str):
                     filename = result["filename"].strip()
                     if filename:
@@ -562,7 +769,13 @@ def probe_media(target: Path | str, input_args: list[str] | None = None) -> dict
         )
         data = json.loads(proc.stdout)
     except Exception as exc:  # noqa: BLE001
-        log.warning("ffprobe failed for %s: %s", str(target)[:120], exc)
+        original_target = str(target)
+        target_text = original_target
+        if target_text.startswith(("http://", "https://")):
+            parsed = urlsplit(target_text)
+            target_text = f"{parsed.scheme}://{parsed.hostname or 'unknown'}{parsed.path}"
+        safe_error = str(exc).replace(original_target, target_text)
+        log.warning("ffprobe failed for %s: %s", target_text[:120], safe_error)
         return {}
 
     streams = data.get("streams", [])
@@ -744,6 +957,9 @@ def make_key(imdb_id: str, ctype: str, season: int | None, episode: int | None) 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     global _semaphore
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(item, SensitiveAccessLogFilter) for item in access_logger.filters):
+        access_logger.addFilter(SensitiveAccessLogFilter())
     _semaphore = asyncio.Semaphore(max(1, int(cfg["max_concurrent_downloads"])))
     yield
 
@@ -1409,6 +1625,58 @@ async def hls(
     except httpx.HTTPError as exc:
         raise HTTPException(502, f"HLS source unreachable: {exc}") from exc
 
+    content_type = upstream.headers.get("content-type", "")
+    is_mp4_proxy = parsed.path.rstrip("/").rsplit("/", 1)[-1].lower() == "mp4-proxy"
+    decoded_transport_stream = None
+    if (
+        upstream.status_code == 200
+        and not upstream.headers.get("content-range")
+        and is_mp4_proxy
+    ):
+        decoded_transport_stream = _extract_jpeg_prefixed_mpeg_ts(upstream.content)
+
+    if cfg.get("hls_debug", False):
+        origin = request.headers.get("origin", "-")
+        if origin != "-":
+            origin_parts = urlsplit(origin)
+            scheme = origin_parts.scheme if origin_parts.scheme in {"http", "https"} else "unknown"
+            origin = f"{scheme}://{origin_parts.hostname or 'unknown'}"
+        range_header = request.headers.get("range", "-")
+        if not re.fullmatch(r"bytes=\d*-\d*(?:,\d*-\d*)*", range_header):
+            range_header = "invalid" if range_header != "-" else "-"
+        safe_content_type = _safe_content_type(content_type)
+        payload_kind = (
+            "jpeg-prefixed-mpeg-ts"
+            if decoded_transport_stream is not None
+            else _hls_payload_kind(upstream.content)
+        )
+        log.info(
+            "HLS debug upstream=%s status=%d type=%s bytes=%d payload=%s origin=%s range=%s",
+            _safe_upstream_label(upstream_url),
+            upstream.status_code,
+            safe_content_type,
+            len(upstream.content),
+            payload_kind,
+            origin,
+            range_header,
+        )
+        if (
+            upstream.status_code < 400
+            and (
+                payload_kind in {"html", "json"}
+                or safe_content_type == "text/html"
+                or safe_content_type == "application/json"
+                or safe_content_type.endswith("+json")
+            )
+        ):
+            log.warning(
+                "HLS proxy received a non-media-looking response from %s: type=%s payload=%s bytes=%d",
+                _safe_upstream_label(upstream_url),
+                safe_content_type,
+                payload_kind,
+                len(upstream.content),
+            )
+
     if upstream.status_code >= 400:
         return Response(
             upstream.content,
@@ -1418,18 +1686,33 @@ async def hls(
     if 300 <= upstream.status_code < 400:
         raise HTTPException(502, "HLS redirect rejected")
 
-    content_type = upstream.headers.get("content-type", "")
+
     is_playlist = (
         parsed.path.lower().endswith((".m3u8", ".m3u"))
         or "mpegurl" in content_type.lower()
         or upstream.content.startswith(b"#EXTM3U")
     )
     if not is_playlist:
+        response_content = upstream.content
+        response_type = content_type or "application/octet-stream"
+        response_headers = _hls_response_headers(upstream)
+        if decoded_transport_stream is not None:
+            response_content = decoded_transport_stream
+            response_type = "video/mp2t"
+            response_headers.pop("accept-ranges", None)
+            response_headers.pop("etag", None)
+            if cfg.get("hls_debug", False):
+                log.info(
+                    "HLS debug decoded upstream=%s wrapper_bytes=%d media_bytes=%d type=video/mp2t",
+                    _safe_upstream_label(upstream_url),
+                    len(upstream.content) - len(decoded_transport_stream),
+                    len(decoded_transport_stream),
+                )
         return Response(
-            upstream.content,
+            response_content,
             status_code=upstream.status_code,
-            media_type=content_type or "application/octet-stream",
-            headers=_hls_response_headers(upstream),
+            media_type=response_type,
+            headers=response_headers,
         )
 
     text = upstream.content.decode("utf-8", errors="replace")

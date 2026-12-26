@@ -66,6 +66,8 @@ Edit `config.json` for the rest:
 {
   "public_url": "",
   "download_file_before": false,
+  "hls_candidate_grace_seconds": 6,
+  "hls_debug": false,
   "stream_provider": "atlantic",
   "providers": [
     { "id": "atlantic", "enabled": true, "priority": 10 },
@@ -87,6 +89,11 @@ Edit `config.json` for the rest:
 
 - `download_file_before: false` uses fast HLS streaming; set it to `true` to
   download an MP4/MKV file before playback.
+- `hls_candidate_grace_seconds` controls how long Oxarus keeps observing the
+  player after its first playlist, so it can capture an alternate master.
+  The value is clamped to 0–30 seconds; the default is 6.
+- `hls_debug: false` keeps HLS proxy diagnostics off by default. Temporarily
+  set it to `true` when troubleshooting playback, then restart Oxarus.
 - `public_url`: the address Nuvio can reach, e.g.
   `http://192.168.1.25:9500`, when Nuvio runs on another device.
 - `providers`: the providers the addon checks, lowest `priority` first.
@@ -191,6 +198,38 @@ same shell, or in the process manager launching Oxarus).
 Make sure Chromium was installed with `playwright install chromium`. For HLS,
 confirm that the player supports `.m3u8` streams. Try the request again if the
 source has expired.
+
+To inspect what the HLS proxy is actually returning:
+
+1. Set `"hls_debug": true` in `config.json` and restart Oxarus.
+2. Keep the Oxarus terminal open, select the stream in Nuvio, and press Play.
+3. Look for `HLS debug` lines. They report the upstream host/resource category,
+   HTTP status, MIME type, response byte count, a payload classification,
+   request Origin, and Range header. They do not print playlist/segment bodies
+   or upstream query strings. HLS access-log paths are also shortened to hide
+   resource tokens.
+4. Interpret the results:
+   - `status=502` or another 5xx means the upstream CDN request failed.
+   - A 2xx playlist should show `payload=hls-playlist` and a non-zero byte
+     count. A 2xx segment should show a media classification such as
+     `mpeg-ts` or `fragmented-mp4` and non-zero bytes.
+   - A 2xx response classified as `html` or `json` is likely an error/challenge
+     page rather than video data; Oxarus emits a warning for it. `other` is only
+     a heuristic miss and is not, by itself, proof that the bytes are invalid.
+   - For a complete `200` response from `mp4-proxy`, Oxarus recognizes a JPEG
+     wrapper only when its parsed end marker is immediately followed by a
+     complete, packet-aligned MPEG-TS stream. It removes that wrapper and serves
+     the verified suffix as `video/mp2t`; debug output labels it
+     `jpeg-prefixed-mpeg-ts`. Other bodies and partial responses are unchanged.
+   - If playlists and segments return non-empty media payloads but Nuvio still
+     does not play, collect the player-side error/codec message as the next
+     diagnostic; HTTP 200 alone does not prove the player decoded the stream.
+5. Set `hls_debug` back to `false` and restart after collecting the relevant
+   lines.
+
+Before sharing logs or HAR files, remove API keys, play tokens, signed URLs,
+query strings, and cookies. The diagnostic log itself omits upstream URLs and
+bodies, but other application/browser logs can still contain sensitive values.
 
 **Download mode fails**
 

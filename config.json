@@ -31,6 +31,8 @@
   "max_concurrent_downloads": 1,
   "download_file_before": false,
   "hls_session_ttl_seconds": 7200,
+  "hls_candidate_grace_seconds": 6,
+  "hls_debug": true,
   "retry_cooldown_seconds": 300,
   "video_extensions": [
     ".mp4",

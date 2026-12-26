@@ -4,7 +4,6 @@ import asyncio
 import base64
 import hashlib
 import hmac
-import html
 import json
 import logging
 import re
@@ -14,12 +13,12 @@ from typing import Any
 
 log = logging.getLogger("nuvio-local.addon")
 
-_FALLBACK_SECRET = "oxarus-addon-config-fallback"
-_CONFIG_VERSION = 1
+_FALLBACK_SECRET = "oxarus-addon-fallback"
+_TOKEN_VERSION = 1
 
 
 # --------------------------------------------------------------------------- #
-# Signing helpers (config + play tokens share the HMAC scheme, kind-tagged)
+# Signing helpers (play tokens use an HMAC scheme, kind-tagged)
 # --------------------------------------------------------------------------- #
 
 
@@ -65,65 +64,10 @@ def _decode_signed(token: str, secret: str, *, kind: str) -> dict[str, Any] | No
     if (
         not isinstance(payload, dict)
         or payload.get("kind") != kind
-        or payload.get("v") != _CONFIG_VERSION
+        or payload.get("v") != _TOKEN_VERSION
     ):
         return None
     return payload
-
-
-# --------------------------------------------------------------------------- #
-# User configuration: /{config}/manifest.json
-# --------------------------------------------------------------------------- #
-
-
-def encode_config(
-    settings: Mapping[str, Any],
-    secret: str,
-    *,
-    known_provider_ids: Iterable[str] | None = None,
-) -> str:
-    providers = settings.get("providers")
-    if not isinstance(providers, list) or not all(
-        isinstance(p, str) and p for p in providers
-    ):
-        raise ValueError("providers must be a non-empty list of provider ids")
-    if not providers:
-        raise ValueError("providers must not be empty")
-    if known_provider_ids is not None:
-        allowed = set(known_provider_ids)
-        providers = [p for p in providers if p in allowed]
-        if not providers:
-            raise ValueError("no known provider selected")
-    payload = {
-        "v": _CONFIG_VERSION,
-        "kind": "config",
-        "providers": list(dict.fromkeys(providers)),  # dedupe, preserve order
-        "download_file_before": bool(settings.get("download_file_before", False)),
-    }
-    return _encode_signed(payload, secret)
-
-
-def decode_config(
-    token: str, secret: str, *, known_provider_ids: Iterable[str] | None = None
-) -> dict[str, Any] | None:
-    payload = _decode_signed(token, secret, kind="config")
-    if payload is None:
-        return None
-    providers = payload.get("providers")
-    if not isinstance(providers, list) or not all(
-        isinstance(p, str) and p for p in providers
-    ):
-        return None
-    if not providers:
-        return None
-    if known_provider_ids is not None:
-        providers = [p for p in providers if p in set(known_provider_ids)]
-        if not providers:
-            return None
-    return {
-        "providers": providers,
-        "download_file_before": bool(payload.get("download_file_before", False)),
-    }
 
 
 # --------------------------------------------------------------------------- #
@@ -132,7 +76,7 @@ def decode_config(
 
 
 def encode_play_token(payload: Mapping[str, Any], secret: str) -> str:
-    data: dict[str, Any] = {"v": _CONFIG_VERSION, "kind": "play"}
+    data: dict[str, Any] = {"v": _TOKEN_VERSION, "kind": "play"}
     for key in (
         "provider",
         "tmdb_id",
@@ -229,7 +173,7 @@ def build_manifest(cfg: Mapping[str, Any]) -> dict[str, Any]:
         "types": ["movie", "series"],
         "idPrefixes": ["tt", "tmdb"],
         "catalogs": [],
-        "behaviorHints": {"configurable": bool(addon.get("configurable", True))},
+        "behaviorHints": {"configurable": False},
     }
 
 
@@ -597,61 +541,3 @@ async def collect_streams(
             if stream is not None:
                 streams.append(stream)
     return dedup_streams(streams)
-
-
-# --------------------------------------------------------------------------- #
-# Configure page (signing happens server-side via POST /configure)
-# --------------------------------------------------------------------------- #
-
-
-def render_configure_page(
-    cfg: Mapping[str, Any],
-    provider_options: list[dict[str, Any]],
-    *,
-    install_url: str = "",
-) -> str:
-    addon = cfg.get("addon") or {}
-    name = html.escape(str(addon.get("name") or "Oxarus"))
-    options_html = (
-        "".join(
-            '<label><input type="checkbox" name="providers" value="{id}"{checked}> {label}</label><br>'.format(
-                id=html.escape(str(o["id"])),
-                checked=" checked" if o.get("enabled") else "",
-                label=html.escape(str(o.get("name") or o["id"])),
-            )
-            for o in provider_options
-        )
-        or "<p>No provider available.</p>"
-    )
-    install_input = html.escape(install_url)
-    return f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>{name} — Configure</title></head>
-<body><h1>{name} — Configure</h1>
-<p>Choose the providers to query and the playback mode. Only selected providers are queried.</p>
-<form id="config-form">
-  <fieldset><legend>Providers</legend>{options_html}</fieldset>
-  <fieldset><legend>Playback mode</legend>
-    <label><input type="radio" name="mode" value="hls" checked> HLS streaming</label><br>
-    <label><input type="radio" name="mode" value="download"> Download file before playback</label>
-  </fieldset>
-  <button type="submit">Generate install URL</button>
-</form>
-<p id="status"></p>
-<label>Install URL: <input id="install-url" type="text" readonly size="80" value="{install_input}"></label>
-<script>
-document.getElementById("config-form").addEventListener("submit", function (event) {{
-  event.preventDefault();
-  var selected = Array.prototype.map.call(
-    document.querySelectorAll('input[name="providers"]:checked'), function (el) {{ return el.value; }});
-  var mode = document.querySelector('input[name="mode"]:checked').value;
-  document.getElementById("status").textContent = "Generating…";
-  fetch("/configure", {{method: "POST", headers: {{"Content-Type": "application/json"}},
-    body: JSON.stringify({{providers: selected, download_file_before: mode === "download"}})}})
-    .then(function (r) {{ return r.json(); }})
-    .then(function (data) {{
-      if (data.install_url) {{ document.getElementById("install-url").value = data.install_url; document.getElementById("status").textContent = "Ready — add this URL to Nuvio."; }}
-      else {{ document.getElementById("status").textContent = data.error || "Unable to generate a configuration."; }}
-    }})
-    .catch(function () {{ document.getElementById("status").textContent = "Request failed."; }});
-}});
-</script></body></html>"""

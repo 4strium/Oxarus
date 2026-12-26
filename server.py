@@ -38,7 +38,6 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
-    HTMLResponse,
     JSONResponse,
     PlainTextResponse,
     RedirectResponse,
@@ -1391,8 +1390,7 @@ async def root(request: Request):
     b = base_url(request)
     return (
         "Nuvio Local Provider is online.\n\n"
-        f"Manifest URL to add to Nuvio: {b}/manifest.json\n"
-        f"Plugin manifest (per provider): {b}/plugin/manifest.json\n"
+        f"Manifest URL to add to Nuvio: {b}/plugin/manifest.json\n"
         f"Library: {b}/api/library\n"
         f"Jobs: {b}/api/jobs\n"
     )
@@ -1528,32 +1526,6 @@ probe_cache = addon_module.ProbeCache(
 )
 
 
-def _provider_options() -> list[dict[str, Any]]:
-    known_ids = set(known_provider_ids())
-    raw = cfg.get("providers")
-    entries: list[dict[str, Any]] = []
-    if isinstance(raw, list) and raw:
-        entries = [
-            entry
-            for entry in raw
-            if isinstance(entry, dict)
-            and isinstance(entry.get("id"), str)
-            and entry["id"] in known_ids
-        ]
-    if not entries:
-        fallback = cfg.get("stream_provider", "atlantic")
-        if isinstance(fallback, str) and fallback in known_ids:
-            entries = [{"id": fallback, "enabled": True}]
-    return [
-        {
-            "id": entry["id"],
-            "name": _configured_provider_name(entry["id"]),
-            "enabled": bool(entry.get("enabled", True)),
-        }
-        for entry in entries
-    ]
-
-
 async def resolve_content(raw_id: str, media_type: str, season: int | None = None, episode: int | None = None) -> ResolvedContent | None:
     if media_type in ("tv", "series", "show"):
         normalized = "series"
@@ -1608,22 +1580,13 @@ def _parse_addon_request(media_type: str, raw: str) -> tuple[str, int | None, in
     return None
 
 
-async def _serve_addon_streams(request: Request, media_type: str, raw: str, *, config_token: str | None = None) -> JSONResponse:
+async def _serve_addon_streams(request: Request, media_type: str, raw: str) -> JSONResponse:
     parsed = _parse_addon_request(media_type, raw)
     if parsed is None:
         return JSONResponse({"streams": []})
     content_id, season, episode = parsed
-    if config_token is not None:
-        settings = addon_module.decode_config(config_token, addon_module.signing_secret(cfg), known_provider_ids=known_provider_ids())
-        if settings is None:
-            return JSONResponse({"streams": []})
-        all_providers = build_providers(cfg)
-        selected = set(settings["providers"])
-        providers = [p for p in all_providers if p.id in selected]
-        mode = "download" if settings.get("download_file_before") else "hls"
-    else:
-        providers = build_providers(cfg)
-        mode = "download" if cfg.get("download_file_before", False) else "hls"
+    providers = build_providers(cfg)
+    mode = "download" if cfg.get("download_file_before", False) else "hls"
     content = await resolve_content(content_id, media_type, season, episode)
     if content is None:
         return JSONResponse({"streams": []})
@@ -1690,44 +1653,9 @@ async def provider_availability(
     }
 
 
-@app.get("/configure")
-async def configure_page(request: Request):
-    return HTMLResponse(addon_module.render_configure_page(cfg, _provider_options()))
-
-
-@app.post("/configure")
-async def configure_submit(request: Request):
-    try:
-        body = await request.json()
-    except Exception as exc:
-        raise HTTPException(400, "Invalid JSON body") from exc
-    if not isinstance(body, dict):
-        raise HTTPException(400, "Expected a JSON object")
-    try:
-        token = addon_module.encode_config(
-            {"providers": body.get("providers"), "download_file_before": bool(body.get("download_file_before", False))},
-            addon_module.signing_secret(cfg), known_provider_ids=known_provider_ids(),
-        )
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    return {"install_url": f"{base_url(request)}/{token}/manifest.json", "config": token}
-
-
 @app.get("/stream/{media_type}/{content_id}")
 async def addon_stream(request: Request, media_type: str, content_id: str):
     return await _serve_addon_streams(request, media_type, content_id)
-
-
-@app.get("/{config}/manifest.json")
-async def addon_config_manifest(request: Request, config: str):
-    if addon_module.decode_config(config, addon_module.signing_secret(cfg), known_provider_ids=known_provider_ids()) is None:
-        raise HTTPException(404, "Unknown configuration")
-    return JSONResponse(addon_module.build_manifest(cfg))
-
-
-@app.get("/{config}/stream/{media_type}/{content_id}")
-async def addon_config_stream(request: Request, config: str, media_type: str, content_id: str):
-    return await _serve_addon_streams(request, media_type, content_id, config_token=config)
 
 
 async def _await_play_job(job: Job) -> None:

@@ -78,7 +78,6 @@ Edit `config.json` for the rest:
     "version": "1.0.0",
     "name": "Oxarus",
     "description": "Streams for movies and series from multiple providers.",
-    "configurable": true,
     "provider_timeout_seconds": 60,
     "probe_ttl_seconds": 600,
     "probe_failure_ttl_seconds": 300,
@@ -102,7 +101,7 @@ Edit `config.json` for the rest:
   `providers` is absent, `stream_provider` is used as a single-provider
   fallback.
 - `addon`: manifest metadata (`id`, `version`, `name`, `description`),
-  `configurable`, and timeout/TTL settings in seconds. Per-provider probing
+  and timeout/TTL settings in seconds. Per-provider probing
   is capped by `provider_timeout_seconds`; one slow or broken provider never
   blocks the others.
 - `api_key` (optional) protects the server. Prefer setting it with the
@@ -116,22 +115,7 @@ export TMDB_API_KEY="your-tmdb-key"   # Linux/macOS; see Configure above
 python server.py
 ```
 
-The terminal displays the manifest address:
-
-```text
-http://your-computer:9500/manifest.json
-```
-
-Add this address to Nuvio. Then search for a movie or TV episode as usual.
-
-### Choosing providers
-
-Open `http://your-computer:9500/configure` in a browser to pick which
-providers to query and whether playback should stream (HLS) or download the
-file first. It generates a personal install URL
-(`http://your-computer:9500/{config}/manifest.json`) — install that instead
-of the plain manifest. Only the selected providers are queried. The plain
-manifest keeps working with all enabled providers.
+Add `http://your-computer:9500/plugin/manifest.json` to Nuvio (replace `your-computer` with your computer's IP address). Then search for a movie or TV episode as usual.
 
 ### How provider selection works
 

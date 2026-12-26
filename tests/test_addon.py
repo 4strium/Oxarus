@@ -70,40 +70,7 @@ class ProviderRegistryTests(unittest.TestCase):
         self.assertEqual(source.url_markers, (".m3u8", "token="))
 
 
-class ConfigCodecTests(unittest.TestCase):
-    def test_round_trip(self):
-        token = addon.encode_config(
-            {"providers": ["vsembed", "atlantic"], "download_file_before": True},
-            "secret",
-            known_provider_ids=["atlantic", "vsembed"],
-        )
-        self.assertEqual(
-            addon.decode_config(
-                token, "secret", known_provider_ids=["atlantic", "vsembed"]
-            ),
-            {"providers": ["vsembed", "atlantic"], "download_file_before": True},
-        )
-
-    def test_tamper_and_wrong_secret_rejected(self):
-        token = addon.encode_config({"providers": ["atlantic"]}, "secret")
-        tampered = token[:-1] + ("0" if token[-1] != "0" else "1")
-        self.assertIsNone(addon.decode_config(tampered, "secret"))
-        self.assertIsNone(addon.decode_config(token, "other"))
-
-    def test_unknown_provider_filtered(self):
-        self.assertRaises(
-            ValueError,
-            addon.encode_config,
-            {"providers": ["nope"]},
-            "secret",
-            known_provider_ids=["atlantic"],
-        )
-        self.assertIsNone(
-            addon.decode_config(
-                "not-a-token", "secret", known_provider_ids=["atlantic"]
-            )
-        )
-
+class PlayTokenTests(unittest.TestCase):
     def test_play_token_round_trip_and_kind_separation(self):
         token = addon.encode_play_token(
             {
@@ -123,9 +90,6 @@ class ConfigCodecTests(unittest.TestCase):
         self.assertEqual(decoded["quality"], "872p")
         self.assertTrue(decoded["variant_selection"])
         self.assertEqual(decoded["audio_group"], "stereo")
-        self.assertIsNone(addon.decode_config(token, "s"))
-        config = addon.encode_config({"providers": ["atlantic"]}, "s")
-        self.assertIsNone(addon.decode_play_token(config, "s"))
 
 
 class ParseTests(unittest.TestCase):
@@ -146,7 +110,6 @@ class ManifestTests(unittest.TestCase):
                     "id": "com.example.x",
                     "version": "1.0.0",
                     "name": " X ",
-                    "configurable": True,
                 }
             }
         )
@@ -155,7 +118,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(manifest["types"], ["movie", "series"])
         self.assertEqual(manifest["idPrefixes"], ["tt", "tmdb"])
         self.assertEqual(manifest["catalogs"], [])
-        self.assertTrue(manifest["behaviorHints"]["configurable"])
+        self.assertFalse(manifest["behaviorHints"]["configurable"])
 
 
 class CollectStreamsTests(unittest.TestCase):

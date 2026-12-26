@@ -5,7 +5,7 @@ Oxarus est un serveur Python local pour Nuvio. Il résout les métadonnées TMDB
 
 ## Architecture et fichiers clés
 - `server.py` : routes FastAPI, rendu des manifestes/plugins, tâches de lecture, proxy HLS et service de fichiers. Le plugin historique reste disponible sur `/providers/localserver.js`.
-- `addon.py` : orchestration des sondes fournisseur, cache, métadonnées des flux et jetons signés de configuration/lecture.
+- `addon.py` : orchestration des sondes fournisseur, cache, métadonnées des flux et jetons signés de lecture.
 - `configuration.py` : fusion des valeurs par défaut, `config.json` et secrets d’environnement (`NUVIO_CONFIG` peut remplacer le chemin du fichier).
 - `downloader.py` : capture Playwright des playlists HLS, validation des variantes, proxy headers et traitement FFmpeg du mode téléchargement.
 - `metadata.py` : requêtes TMDB, cache des résultats et journalisation des statuts HTTP sans clé API.

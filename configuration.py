@@ -43,7 +43,6 @@ DEFAULTS: dict[str, Any] = {
         "version": "1.0.0",
         "name": "Oxarus",
         "description": "Streams for movies and series from multiple providers.",
-        "configurable": True,
         "provider_timeout_seconds": 60,
         "probe_ttl_seconds": 600,
         "probe_failure_ttl_seconds": 300,

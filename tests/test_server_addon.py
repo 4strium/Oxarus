@@ -180,27 +180,6 @@ class ServerAddonTests(unittest.TestCase):
         )
         self.assertEqual(len({s["url"] for s in streams}), 2)
 
-    def test_config_round_trip_and_filtering(self):
-        r = self.client.post(
-            "/configure", json={"providers": ["vsembed"], "download_file_before": False}
-        )
-        self.assertEqual(r.status_code, 200)
-        install_url = r.json()["install_url"]
-        prefix = install_url.rsplit("/manifest.json", 1)[0]
-        self.assertEqual(self.client.get(install_url).status_code, 200)
-        self.assertEqual(self.client.get(f"{prefix}/manifest.json").status_code, 200)
-        # Only vsembed is queried for this configuration.
-        self._stubbed()
-        streams = self.client.get(f"{prefix}/stream/movie/tt0133093.json").json()[
-            "streams"
-        ]
-        # The stub returns vsembed unavailable, so nothing is offered for this config.
-        self.assertEqual(streams, [])
-        self.assertEqual(
-            self.client.get(f"{prefix}/stream/movie/tt0133093.json").status_code, 200
-        )
-        self.assertEqual(self.client.get("/bad-config/manifest.json").status_code, 404)
-
     def test_play_hls_uses_cached_probe_without_job(self):
         content = ResolvedContent(
             tmdb_id="603", imdb_id="tt0133093", title="The Matrix", media_type="movie"

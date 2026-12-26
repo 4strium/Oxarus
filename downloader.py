@@ -20,19 +20,15 @@ STREAMING_PROVIDERS = {
     "vsembed": {
         "base_url": "https://vsembed.ru/",
         "movie_url": "https://vsembed.ru/embed/movie/{}/",
-        "meta_movie_url": "https://data.vidsrc.sh/api.php?type=movie&imdb={}",
         "tv_url": "https://vsembed.ru/embed/tv/{}?season={}&episode={}",
-        "meta_tv_url": "https://data.vidsrc.sh/api.php?type=tv&imdb={}&season={}&episode={}",
         "url_markers": [".m3u8", "token="],
         "tmdb_supported": False,
         "hls_referer": False,
     },
     "atlantic": {
-        "base_url": "https://atlantic.st/",
-        "movie_url": "https://atlantic.st/embed/movie/{}/",
-        "meta_movie_url": "https://db.wecollege.net/3/movie/{}?append_to_response=external_ids&language=en",
-        "tv_url": "https://atlantic.st/embed/tv/{}/{}/{}",
-        "meta_tv_url": "https://db.wecollege.net/3/tv/{}?append_to_response=external_ids&language=en",
+        "base_url": "https://atlantic.bz/",
+        "movie_url": "https://atlantic.bz/watch/{}",
+        "tv_url": "https://atlantic.bz/watch/{}/{}/{}",
         "url_markers": [],
         "tmdb_supported": True,
     },
@@ -337,14 +333,20 @@ async def extract_video_stream(
         if season is None or episode is None:
             raise ValueError("Season and episode are required for a series.")
         video_player_url = STREAMING_PROVIDERS[provider]['tv_url'].format(db_id, season, episode)
-        metadata_api_url = STREAMING_PROVIDERS[provider]['meta_tv_url'].format(db_id, season, episode)
         default_filename = f"{tmdb_data['title']} S{season:02d} E{episode:02d}.mp4"
     else:
         video_player_url = STREAMING_PROVIDERS[provider]['movie_url'].format(db_id)
-        metadata_api_url = STREAMING_PROVIDERS[provider]['meta_movie_url'].format(db_id)
         default_filename = f"{tmdb_data['title']}.mp4"
 
+    # Title/filename come from the TMDB lookup; quality is refined later
+    # from the intercepted HLS playlist / download.
+    output_filename = default_filename
+    media_title = tmdb_data['title']
+    quality_hint = None
+
     download_root = Path(output_dir) if output_dir is not None else Path(__file__).resolve().parent / "downloads"
+
+    print(f"Player URL: {video_player_url}")
 
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(
@@ -355,46 +357,6 @@ async def extract_video_stream(
             viewport={"width": 1280, "height": 720},
             locale="fr-FR"
         )
-
-        api_response = await browser_context.request.get(metadata_api_url)
-
-        output_filename = default_filename
-        media_title = db_id
-        quality_hint = None
-        if api_response.ok:
-            try:
-                metadata = await api_response.json()
-
-                if provider == 'vsembed':
-                    data = metadata.get("data", {}) if isinstance(metadata, dict) else {}
-                else :
-                  data = metadata
-
-                if isinstance(data, dict):
-                    for title_key in ("title", "name", "movie_name", "series_name", "show_name"):
-                        candidate = data.get(title_key)
-                        if isinstance(candidate, str) and candidate.strip():
-                            media_title = candidate.strip()
-                            break
-
-                    if provider == 'vsembed':
-                        file_path = data.get("file_name", "")
-
-                        if isinstance(file_path, str) and file_path.strip():
-                            # Never reuse directories supplied by the API.
-                            output_filename = file_path.replace("\\", "/").rsplit("/", 1)[-1]
-                            if Path(output_filename).suffix.lower() not in (".mp4", ".mkv"):
-                                output_filename = f"{Path(output_filename).stem or db_id}.mp4"
-                    else:
-                        output_filename = default_filename
-
-                    quality_hint = _detect_quality_hint(
-                        output_filename,
-                        str(data.get("quality", "")),
-                        str(data.get("label", "")),
-                    )
-            except Exception as e:
-                print(f"[WARNING] Unable to parse JSON metadata: {e}")
 
         dl_output_path = Path("/")
         if not stream_only:

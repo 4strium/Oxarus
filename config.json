@@ -7,7 +7,21 @@
   ],
   "api_key": "",
   "stream_provider": "atlantic",
-  "tmdb_api_key": "",
+  "providers": [
+    { "id": "atlantic", "name": "Atlantic", "enabled": true, "priority": 10 },
+    { "id": "vsembed", "name": "VsEmbed", "enabled": true, "priority": 20 }
+  ],
+  "addon": {
+    "id": "com.oxarus.providers",
+    "version": "1.0.0",
+    "name": "Oxarus",
+    "description": "Streams for movies and series from multiple providers.",
+    "configurable": true,
+    "provider_timeout_seconds": 60,
+    "probe_ttl_seconds": 600,
+    "probe_failure_ttl_seconds": 300,
+    "play_timeout_seconds": 300
+  },
   "tmdb_language": "fr-FR",
   "download_dir": "./downloads",
   "downloader": {
@@ -22,7 +36,7 @@
     ".mp4",
     ".mkv"
   ],
-  "manifest_format": "scrapers",
+  "manifest_format": "addon",
   "provider": {
     "id": "local-server",
     "name": "Oxarus",

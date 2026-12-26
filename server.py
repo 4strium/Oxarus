@@ -31,22 +31,33 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
+    HTMLResponse,
     JSONResponse,
     PlainTextResponse,
+    RedirectResponse,
     Response,
     StreamingResponse,
 )
 
-from configuration import BASE_DIR, LIBRARY_PATH, PROVIDER_TEMPLATE, load_config
+import addon as addon_module
+from configuration import (
+    BASE_DIR,
+    LIBRARY_PATH,
+    PROVIDER_PLUGIN_TEMPLATE,
+    PROVIDER_TEMPLATE,
+    load_config,
+)
 from downloader import hls_header_sets, hls_master_variants
-from metadata import tmdb_lookup
+from metadata import tmdb_lookup, tmdb_lookup_by_imdb
+from providers import build_providers, known_provider_ids
+from providers.base import ResolvedContent
 
 cfg = load_config()
 # Backward compatibility: use the legacy key when it is the only one available.
@@ -138,12 +149,13 @@ def _run_download(
     episode: int | None,
     *,
     stream_only: bool,
+    provider: str | None = None,
 ) -> Any:
     """Run in a dedicated thread with its own asyncio loop,
     exactly like asyncio.run(extract_video_stream(...))."""
     fn = _load_downloader()
     kwargs: dict[str, Any] = {
-        "provider": cfg["stream_provider"],
+        "provider": provider or cfg.get("stream_provider", "atlantic"),
         "tmdb_id": tmdb_id,
         "content_type": ctype,
         "season": season,
@@ -208,10 +220,11 @@ def locate_file(result: Any, before: dict, started: float) -> Path | None:
 
 
 class Job:
-    def __init__(self, job_key: str, content_key: str, mode: str):
+    def __init__(self, job_key: str, content_key: str, mode: str, provider: str | None = None):
         self.job_key = job_key
         self.content_key = content_key
         self.mode = mode  # "hls" | "download"
+        self.provider = provider or cfg.get("stream_provider", "atlantic")
         self.status = "queued"  # queued | downloading | ready | failed
         self.error: str | None = None
         self.source_url: str | None = None
@@ -309,11 +322,11 @@ def _hls_codec_labels(codecs: str) -> tuple[str | None, list[str]]:
     return video, list(dict.fromkeys(audio))
 
 
-async def _probe_hls(playlist_url: str) -> dict[str, Any]:
+async def _probe_hls(playlist_url: str, provider: str | None = None) -> dict[str, Any]:
     """Retrieve quality, codecs, bitrate, available qualities, and duration for an HLS stream."""
     info: dict[str, Any] = {"quality": detect_hls_quality(playlist_url)}
     variants: list[dict] = []
-    header_sets = hls_header_sets(playlist_url, cfg["stream_provider"])
+    header_sets = hls_header_sets(playlist_url, provider or cfg.get("stream_provider", "atlantic"))
     try:
         async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
             master = await _fetch_hls_playlist(client, playlist_url, header_sets)
@@ -388,6 +401,7 @@ async def _run_job(
                 season,
                 episode,
                 stream_only=(job.mode == "hls"),
+                provider=job.provider,
             )
 
             if job.mode == "hls":
@@ -396,7 +410,7 @@ async def _run_job(
                     raise RuntimeError("HLS capture finished without a playlist URL")
                 job.source_url = playlist_url
                 result_quality = result.get("quality") if isinstance(result, dict) else None
-                job.media = await _probe_hls(playlist_url)
+                job.media = await _probe_hls(playlist_url, provider=job.provider)
                 job.quality = result_quality or job.media["quality"]
                 if isinstance(result, dict) and isinstance(result.get("filename"), str):
                     filename = result["filename"].strip()
@@ -439,15 +453,17 @@ def ensure_job(
     season: int | None,
     episode: int | None,
     title: str,
+    provider: str | None = None,
 ) -> Job:
-    job_key = f"{mode}:{content_key}"
+    provider = provider or cfg.get("stream_provider", "atlantic")
+    job_key = f"{mode}:{provider}:{content_key}"
     job = jobs.get(job_key)
     if job:
         if job.status in ("queued", "downloading"):
             return job
         if job.status == "failed" and time.time() - (job.finished or 0) < cfg["retry_cooldown_seconds"]:
             return job
-    job = Job(job_key=job_key, content_key=content_key, mode=mode)
+    job = Job(job_key=job_key, content_key=content_key, mode=mode, provider=provider)
     jobs[job_key] = job
     job.task = asyncio.create_task(_run_job(job, tmdb_id, ctype, season, episode, title))
     return job
@@ -617,24 +633,30 @@ def _stream_filename(title: str, extension: str = ".mp4") -> str:
     return f"{filename or 'video'}{extension}"
 
 
-def build_hls_stream(job: Job, request: Request, title: str) -> list[dict]:
-    if not job.source_url:
-        return []
+def register_hls_session(playlist_url: str, provider: str, request: Request) -> str:
+    """Register a proxied HLS session and return its /hls/... URL."""
     session_id = hashlib.sha256(
-        f"{job.job_key}:{job.source_url}".encode()
+        f"{provider}:{playlist_url}".encode()
     ).hexdigest()[:24]
     hls_sessions[session_id] = {
-        "url": job.source_url,
+        "url": playlist_url,
         "created": time.time(),
         "last_access": time.time(),
-        "allowed_hosts": {urlsplit(job.source_url).hostname},
+        "allowed_hosts": {urlsplit(playlist_url).hostname},
         # Header sets (referer, origin) to try; the successful one is cached per host.
-        "header_sets": hls_header_sets(job.source_url, cfg["stream_provider"]),
+        "header_sets": hls_header_sets(playlist_url, provider),
         "host_header_index": {},
     }
-    url = f"{base_url(request)}/hls/{session_id}/{_encode_hls_resource(job.source_url)}"
+    url = f"{base_url(request)}/hls/{session_id}/{_encode_hls_resource(playlist_url)}"
     if cfg["api_key"]:
         url += f"?key={quote(cfg['api_key'])}"
+    return url
+
+
+def build_hls_stream(job: Job, request: Request, title: str, provider: str | None = None) -> list[dict]:
+    if not job.source_url:
+        return []
+    url = register_hls_session(job.source_url, provider or job.provider, request)
     media = job.media or {}
     filename = job.filename or _stream_filename(title, ".m3u8")
     quality = job.quality or detect_hls_quality(job.source_url)
@@ -726,6 +748,7 @@ async def root(request: Request):
     return (
         "Nuvio Local Provider is online.\n\n"
         f"Manifest URL to add to Nuvio: {b}/manifest.json\n"
+        f"Plugin manifest (per provider): {b}/plugin/manifest.json\n"
         f"Library: {b}/api/library\n"
         f"Jobs: {b}/api/jobs\n"
     )
@@ -741,27 +764,43 @@ async def health():
 
 @app.get("/manifest.json")
 async def manifest(request: Request):
+    return JSONResponse(addon_module.build_manifest(cfg))
+
+
+@app.get("/plugin/manifest.json")
+async def plugin_manifest(request: Request):
+    """Nuvio plugin (scrapers) manifest: one entry per enabled provider.
+
+    Each entry points at a generated /providers/{provider_id}.js file.
+    The legacy single localserver entry is no longer listed here; its
+    /providers/localserver.js file is still served for existing installs.
+    """
     p = cfg["provider"]
-    entry = {
-        "id": p["id"],
-        "name": p["name"],
-        "description": p["description"],
-        "version": p["version"],
-        "author": p["author"],
-        "supportedTypes": ["movie", "tv"],
-        "filename": "providers/localserver.js",
-        "enabled": True,
-        "logo": "",
-        "contentLanguage": p["content_language"],
-        "formats": [e.lstrip(".") for e in cfg["video_extensions"]],
-        "limited": False,
-        "disabledPlatforms": [],
-        "supportsExternalPlayer": True,
-    }
-    if cfg["manifest_format"] == "scrapers":
-        body: Any = {"name": p["name"], "version": p["version"], "scrapers": [entry]}
-    else:
-        body = [entry]
+    version = (cfg.get("addon") or {}).get("version") or p["version"]
+    scrapers = [
+        {
+            "id": f"oxarus-{provider.id}",
+            "name": f"Oxarus — {provider.name}",
+            "description": (
+                f"{provider.name} streams via the Oxarus local server: "
+                "availability is checked first, playback starts only "
+                "after you select a stream."
+            ),
+            "version": str(version),
+            "author": p["author"],
+            "supportedTypes": ["movie", "tv"],
+            "filename": f"providers/{provider.id}.js",
+            "enabled": True,
+            "logo": "",
+            "contentLanguage": p["content_language"],
+            "formats": [e.lstrip(".") for e in cfg["video_extensions"]],
+            "limited": False,
+            "disabledPlatforms": [],
+            "supportsExternalPlayer": True,
+        }
+        for provider in build_providers(cfg)
+    ]
+    body: Any = {"name": p["name"], "version": str(version), "scrapers": scrapers}
     return JSONResponse(body)
 
 
@@ -780,6 +819,301 @@ async def provider_js(request: Request):
     for k, v in replacements.items():
         code = code.replace(k, v)
     return Response(code, media_type="application/javascript; charset=utf-8")
+
+
+def _render_provider_plugin(request: Request, provider_id: str) -> Response:
+    """Generated per-provider Nuvio plugin (availability check only).
+
+    The plugin calls /api/providers/{provider_id}/availability and returns
+    the pending stream it gets back; nothing is captured or downloaded
+    until the user selects that stream (see /play/...).
+    """
+    if provider_id not in known_provider_ids():
+        raise HTTPException(404, "Unknown provider")
+    names = {p.id: p.name for p in build_providers(cfg)}
+    names.setdefault(provider_id, provider_id)
+    code = PROVIDER_PLUGIN_TEMPLATE.read_text(encoding="utf-8")
+    replacements = {
+        "__BASE_URL__": json.dumps(base_url(request)),
+        "__API_KEY__": json.dumps(cfg["api_key"]),
+        "__PROVIDER_ID__": json.dumps(provider_id),
+        "__PROVIDER_NAME__": json.dumps(names.get(provider_id, provider_id)),
+        "__AVAILABILITY_ENDPOINT__": json.dumps(
+            f"/api/providers/{provider_id}/availability"
+        ),
+    }
+    for k, v in replacements.items():
+        code = code.replace(k, v)
+    return Response(code, media_type="application/javascript; charset=utf-8")
+
+
+@app.get("/providers/{provider_id}.js")
+async def provider_plugin_js(request: Request, provider_id: str):
+    return _render_provider_plugin(request, provider_id)
+
+
+@app.get("/plugin/providers/{provider_id}.js")
+async def plugin_provider_js(request: Request, provider_id: str):
+    """Alias of /providers/{provider_id}.js.
+
+    Nuvio resolves the manifest's relative `filename` ("providers/{id}.js")
+    against the manifest URL, i.e. /plugin/manifest.json ->
+    /plugin/providers/{id}.js, so that path must serve the plugin too.
+    """
+    return _render_provider_plugin(request, provider_id)
+
+
+# ---- Nuvio HTTP addon (multi-provider, probe then select) ------------------- #
+
+_addon_cfg = cfg.get("addon") or {}
+probe_cache = addon_module.ProbeCache(
+    ttl_seconds=float(_addon_cfg.get("probe_ttl_seconds", 600) or 600),
+    failure_ttl_seconds=float(_addon_cfg.get("probe_failure_ttl_seconds", 300) or 300),
+)
+
+
+def _provider_options() -> list[dict[str, Any]]:
+    names = {"atlantic": "Atlantic", "vsembed": "VsEmbed"}
+    raw = cfg.get("providers")
+    entries: list[dict[str, Any]] = []
+    if isinstance(raw, list) and raw:
+        for entry in raw:
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+                entries.append(entry)
+    if not entries:
+        entries = [{"id": cfg.get("stream_provider", "atlantic"), "enabled": True}]
+    return [
+        {
+            "id": e["id"],
+            "name": e.get("name") or names.get(e["id"], e["id"]),
+            "enabled": bool(e.get("enabled", True)),
+        }
+        for e in entries
+    ]
+
+
+async def resolve_content(raw_id: str, media_type: str, season: int | None = None, episode: int | None = None) -> ResolvedContent | None:
+    if media_type in ("tv", "series", "show"):
+        normalized = "series"
+    elif media_type == "movie":
+        normalized = "movie"
+    else:
+        return None
+    if normalized == "series" and (season is None or episode is None):
+        return None
+    parsed = addon_module.parse_content_id(unquote(raw_id))
+    if parsed is None:
+        return None
+    if not cfg.get("tmdb_api_key"):
+        log.warning("TMDB_API_KEY is not set; addon stream lookup unavailable")
+        return None
+    kind, value = parsed
+    try:
+        if kind == "imdb":
+            meta = await tmdb_lookup_by_imdb(value, normalized, cfg["tmdb_api_key"], cfg["tmdb_language"])
+            return ResolvedContent(tmdb_id=meta["tmdb_id"], imdb_id=value, title=meta.get("title", value), media_type=normalized, season=season, episode=episode)
+        meta = await tmdb_lookup(value, "tv" if normalized == "series" else "movie", cfg["tmdb_api_key"], cfg["tmdb_language"])
+        return ResolvedContent(tmdb_id=value, imdb_id=meta.get("imdb_id", ""), title=meta.get("title", value), media_type=normalized, season=season, episode=episode)
+    except Exception as exc:  # noqa: BLE001 - unknown/malformed ID or TMDB failure: no streams, never a 500
+        log.info("Unable to resolve %s %s: %s", media_type, raw_id, exc)
+        return None
+
+
+def _parse_addon_request(media_type: str, raw: str) -> tuple[str, int | None, int | None] | None:
+    raw = unquote(raw)
+    if not raw.endswith(".json"):
+        return None
+    parts = raw[: -len(".json")].split(":")
+    if media_type == "movie":
+        if len(parts) != 1 or not parts[0]:
+            return None
+        return parts[0], None, None
+    if media_type == "series":
+        if len(parts) != 3:
+            return None
+        try:
+            season, episode = int(parts[1]), int(parts[2])
+        except ValueError:
+            return None
+        if season < 1 or episode < 1:
+            return None
+        return parts[0], season, episode
+    return None
+
+
+async def _serve_addon_streams(request: Request, media_type: str, raw: str, *, config_token: str | None = None) -> JSONResponse:
+    parsed = _parse_addon_request(media_type, raw)
+    if parsed is None:
+        return JSONResponse({"streams": []})
+    content_id, season, episode = parsed
+    if config_token is not None:
+        settings = addon_module.decode_config(config_token, addon_module.signing_secret(cfg), known_provider_ids=known_provider_ids())
+        if settings is None:
+            return JSONResponse({"streams": []})
+        all_providers = build_providers(cfg)
+        selected = set(settings["providers"])
+        providers = [p for p in all_providers if p.id in selected]
+        mode = "download" if settings.get("download_file_before") else "hls"
+    else:
+        providers = build_providers(cfg)
+        mode = "download" if cfg.get("download_file_before", False) else "hls"
+    content = await resolve_content(content_id, media_type, season, episode)
+    if content is None:
+        return JSONResponse({"streams": []})
+    streams = await addon_module.collect_streams(
+        providers, content, cache=probe_cache, base_url=base_url(request), mode=mode,
+        secret=addon_module.signing_secret(cfg), api_key=cfg.get("api_key", ""),
+    )
+    return JSONResponse({"streams": streams})
+
+
+@app.get("/api/providers/{provider_id}/availability")
+async def provider_availability(
+    request: Request,
+    provider_id: str,
+    tmdb_id: str | None = None,
+    media_type: str = Query("movie", alias="type"),
+    season: int | None = None,
+    episode: int | None = None,
+    mode: str | None = None,
+):
+    """Check availability for ONE provider only (used by per-provider plugins).
+
+    Probes that provider (HLS capture only, cached) and returns pending
+    streams pointing at /play/{mode}/{provider}/{token}. Selecting a stream
+    is what starts capturing/downloading from the provider — this endpoint
+    never downloads a file. Unknown provider -> 404; a disabled provider
+    or an unresolvable title -> available=False with no streams.
+    """
+    check_key(request)
+    if provider_id not in known_provider_ids():
+        raise HTTPException(404, "Unknown provider")
+    if not tmdb_id:
+        raise HTTPException(400, "tmdb_id is required")
+    if media_type in ("tv", "series", "show"):
+        normalized = "series"
+        if season is None or episode is None:
+            raise HTTPException(400, "season and episode are required for type=tv")
+    elif media_type == "movie":
+        normalized = "movie"
+    else:
+        raise HTTPException(400, "type must be movie or tv")
+    if mode is not None and mode not in ("hls", "download"):
+        raise HTTPException(400, "mode must be hls or download")
+    provider = next((p for p in build_providers(cfg) if p.id == provider_id), None)
+    if provider is None:
+        return {"provider": provider_id, "available": False, "streams": []}
+    content = await resolve_content(tmdb_id, normalized, season, episode)
+    if content is None:
+        return {"provider": provider_id, "name": provider.name, "available": False, "streams": []}
+    streams = await addon_module.collect_streams(
+        [provider],
+        content,
+        cache=probe_cache,
+        base_url=base_url(request),
+        mode=mode or ("download" if cfg.get("download_file_before", False) else "hls"),
+        secret=addon_module.signing_secret(cfg),
+        api_key=cfg.get("api_key", ""),
+    )
+    return {
+        "provider": provider_id,
+        "name": provider.name,
+        "available": bool(streams),
+        "streams": streams,
+    }
+
+
+@app.get("/configure")
+async def configure_page(request: Request):
+    return HTMLResponse(addon_module.render_configure_page(cfg, _provider_options()))
+
+
+@app.post("/configure")
+async def configure_submit(request: Request):
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(400, "Invalid JSON body") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Expected a JSON object")
+    try:
+        token = addon_module.encode_config(
+            {"providers": body.get("providers"), "download_file_before": bool(body.get("download_file_before", False))},
+            addon_module.signing_secret(cfg), known_provider_ids=known_provider_ids(),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"install_url": f"{base_url(request)}/{token}/manifest.json", "config": token}
+
+
+@app.get("/stream/{media_type}/{content_id}")
+async def addon_stream(request: Request, media_type: str, content_id: str):
+    return await _serve_addon_streams(request, media_type, content_id)
+
+
+@app.get("/{config}/manifest.json")
+async def addon_config_manifest(request: Request, config: str):
+    if addon_module.decode_config(config, addon_module.signing_secret(cfg), known_provider_ids=known_provider_ids()) is None:
+        raise HTTPException(404, "Unknown configuration")
+    return JSONResponse(addon_module.build_manifest(cfg))
+
+
+@app.get("/{config}/stream/{media_type}/{content_id}")
+async def addon_config_stream(request: Request, config: str, media_type: str, content_id: str):
+    return await _serve_addon_streams(request, media_type, content_id, config_token=config)
+
+
+async def _await_play_job(job: Job) -> None:
+    if job.status in ("queued", "downloading"):
+        try:
+            await asyncio.wait_for(job.event.wait(), timeout=float(_addon_cfg.get("play_timeout_seconds", 300) or 300))
+        except TimeoutError:
+            log.warning("Play job %s timed out", job.job_key)
+
+
+async def _serve_play(request: Request, provider: str, token: str, expected_mode: str):
+    check_key(request)
+    payload = addon_module.decode_play_token(token, addon_module.signing_secret(cfg))
+    if payload is None or payload.get("provider") != provider or payload.get("mode") != expected_mode:
+        raise HTTPException(400, "Invalid play token")
+    content = ResolvedContent(
+        tmdb_id=payload["tmdb_id"], imdb_id=payload.get("imdb_id", ""), title=payload.get("title", payload["tmdb_id"]),
+        media_type=payload["media_type"], season=payload.get("season"), episode=payload.get("episode"),
+    )
+    ctype = "tv" if content.media_type == "series" else "movie"
+    display_title = content.title
+    if ctype == "tv" and content.season is not None and content.episode is not None:
+        display_title = f"{content.title} S{content.season:02d}E{content.episode:02d}"
+    content_key = make_key(content.imdb_id or content.tmdb_id, ctype, content.season, content.episode)
+    if expected_mode == "hls":
+        probe = probe_cache.get(addon_module.probe_cache_key(provider, content))
+        if probe is not None and getattr(probe, "available", False) and getattr(probe, "playlist_url", None):
+            return RedirectResponse(register_hls_session(probe.playlist_url, provider, request), status_code=307)
+        job = ensure_job(content_key, "hls", content.tmdb_id, ctype, content.season, content.episode, display_title, provider=provider)
+        await _await_play_job(job)
+        if job.status != "ready" or not job.source_url:
+            raise HTTPException(502, job.error or "HLS capture failed")
+        return RedirectResponse(register_hls_session(job.source_url, provider, request), status_code=307)
+    job = ensure_job(content_key, "download", content.tmdb_id, ctype, content.season, content.episode, display_title, provider=provider)
+    await _await_play_job(job)
+    entry = job.entry or (library.get(content_key) if job.status == "ready" else None)
+    if job.status != "ready" or not entry:
+        raise HTTPException(502, job.error or "Download failed")
+    path = Path(entry["path"])
+    url = f"{base_url(request)}/media/{entry['id']}/{quote(path.name)}"
+    if cfg["api_key"]:
+        url += f"?key={quote(cfg['api_key'])}"
+    return RedirectResponse(url, status_code=307)
+
+
+@app.get("/play/hls/{provider}/{token}")
+async def play_hls(request: Request, provider: str, token: str):
+    return await _serve_play(request, provider, token, "hls")
+
+
+@app.get("/play/download/{provider}/{token}")
+async def play_download(request: Request, provider: str, token: str):
+    return await _serve_play(request, provider, token, "download")
 
 
 # ---- Main API -------------------------------------------------------------- #
@@ -1186,7 +1520,8 @@ async def media(file_id: str, filename: str, request: Request):
 if __name__ == "__main__":
     ip = local_ip()
     shown = (cfg["public_url"] or f"http://{ip}:{cfg['port']}").rstrip("/")
-    print(f"\n🚀 Server started             : {shown}/")
+    print(f"🚀 Server started             : {shown}/")
     print(f"📝 Manifest to add to Nuvio  : {shown}/manifest.json")
+    print(f"🧩 Plugin manifest (per provider): {shown}/plugin/manifest.json")
     print(f"📂 Download directory         : {DOWNLOAD_DIR}\n")
     uvicorn.run(app, host=cfg["host"], port=int(cfg["port"]), log_level="info")

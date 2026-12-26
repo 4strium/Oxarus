@@ -1,0 +1,307 @@
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+os.environ.setdefault("TMDB_API_KEY", "test-key")
+
+from fastapi.testclient import TestClient
+
+import addon
+import server
+from providers.base import ProbeResult, ResolvedContent
+
+
+class StubProvider:
+    def __init__(self, provider_id, name, priority, *, available=True, quality="1080p"):
+        self.id = provider_id
+        self.name = name
+        self.priority = priority
+        self.timeout_seconds = 5.0
+        self.available = available
+        self.quality = quality
+        self.calls = 0
+
+    async def check(self, content):
+        self.calls += 1
+        if not self.available:
+            return ProbeResult(available=False, error="not here")
+        return ProbeResult(
+            available=True,
+            playlist_url=f"https://{self.id}.example.com/v.m3u8",
+            quality=self.quality,
+            filename="v.m3u8",
+        )
+
+
+class ServerAddonTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(server.app)
+        server.probe_cache.clear()
+
+    def _stubbed(self):
+        providers = [
+            StubProvider("atlantic", "Atlantic", 10),
+            StubProvider("vsembed", "VsEmbed", 20, available=False, quality="720p"),
+        ]
+        content = ResolvedContent(
+            tmdb_id="603", imdb_id="tt0133093", title="The Matrix", media_type="movie"
+        )
+        patchers = [
+            mock.patch.object(server, "build_providers", return_value=providers),
+            mock.patch.object(server, "resolve_content", return_value=content),
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_manifest(self):
+        r = self.client.get("/manifest.json", headers={"Origin": "http://player"})
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["resources"], ["stream"])
+        self.assertEqual(body["types"], ["movie", "series"])
+        self.assertEqual(r.headers.get("access-control-allow-origin"), "*")
+
+    def test_plugin_manifest_kept(self):
+        r = self.client.get("/plugin/manifest.json")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("scrapers", r.json())
+
+    def test_unknown_and_malformed_return_empty(self):
+        with mock.patch.object(server, "resolve_content", return_value=None):
+            self.assertEqual(
+                self.client.get("/stream/movie/tt0000000.json").json(), {"streams": []}
+            )
+            self.assertEqual(
+                self.client.get("/stream/movie/nope!.json").json(), {"streams": []}
+            )
+            self.assertEqual(
+                self.client.get("/stream/series/tt0944947.json").json(), {"streams": []}
+            )
+
+    def test_stream_one_entry_per_available_provider(self):
+        self._stubbed()
+        r = self.client.get("/stream/movie/tt0133093.json")
+        self.assertEqual(r.status_code, 200)
+        streams = r.json()["streams"]
+        self.assertEqual(len(streams), 1)  # vsembed unavailable
+        self.assertEqual(streams[0]["name"], "Atlantic 1080p")
+        self.assertIn("/play/hls/atlantic/", streams[0]["url"])
+        # A second provider becomes available -> two labelled entries, no duplicates.
+        server.probe_cache.clear()
+        with mock.patch.object(
+            server,
+            "build_providers",
+            return_value=[
+                StubProvider("atlantic", "Atlantic", 10),
+                StubProvider("vsembed", "VsEmbed", 20, quality="720p"),
+            ],
+        ):
+            streams = self.client.get("/stream/movie/tt0133093.json").json()["streams"]
+        self.assertEqual(
+            [s["name"] for s in streams], ["Atlantic 1080p", "VsEmbed 720p"]
+        )
+        self.assertEqual(len({s["url"] for s in streams}), 2)
+
+    def test_config_round_trip_and_filtering(self):
+        r = self.client.post(
+            "/configure", json={"providers": ["vsembed"], "download_file_before": False}
+        )
+        self.assertEqual(r.status_code, 200)
+        install_url = r.json()["install_url"]
+        prefix = install_url.rsplit("/manifest.json", 1)[0]
+        self.assertEqual(self.client.get(install_url).status_code, 200)
+        self.assertEqual(self.client.get(f"{prefix}/manifest.json").status_code, 200)
+        # Only vsembed is queried for this configuration.
+        self._stubbed()
+        streams = self.client.get(f"{prefix}/stream/movie/tt0133093.json").json()[
+            "streams"
+        ]
+        # The stub returns vsembed unavailable, so nothing is offered for this config.
+        self.assertEqual(streams, [])
+        self.assertEqual(
+            self.client.get(f"{prefix}/stream/movie/tt0133093.json").status_code, 200
+        )
+        self.assertEqual(self.client.get("/bad-config/manifest.json").status_code, 404)
+
+    def test_play_hls_uses_cached_probe_without_job(self):
+        content = ResolvedContent(
+            tmdb_id="603", imdb_id="tt0133093", title="The Matrix", media_type="movie"
+        )
+        server.probe_cache.put(
+            addon.probe_cache_key("atlantic", content),
+            ProbeResult(
+                available=True,
+                playlist_url="https://atlantic.example.com/v.m3u8",
+                quality="1080p",
+            ),
+        )
+        token = addon.encode_play_token(
+            {
+                "provider": "atlantic",
+                "tmdb_id": "603",
+                "imdb_id": "tt0133093",
+                "media_type": "movie",
+                "mode": "hls",
+            },
+            addon.signing_secret(server.cfg),
+        )
+        with mock.patch.object(server, "ensure_job") as ensure_job:
+            r = self.client.get(f"/play/hls/atlantic/{token}", follow_redirects=False)
+        self.assertEqual(r.status_code, 307)
+        self.assertIn("/hls/", r.headers["location"])
+        ensure_job.assert_not_called()
+        self.assertEqual(
+            self.client.get(
+                "/play/hls/atlantic/not-a-token", follow_redirects=False
+            ).status_code,
+            400,
+        )
+
+    def test_provider_availability_probes_only_requested_provider(self):
+        atlantic = StubProvider("atlantic", "Atlantic", 10)
+        vsembed = StubProvider("vsembed", "VsEmbed", 20, available=False)
+        content = ResolvedContent(
+            tmdb_id="603", imdb_id="tt0133093", title="The Matrix", media_type="movie"
+        )
+        with mock.patch.object(server, "build_providers", return_value=[atlantic, vsembed]), \
+                mock.patch.object(server, "resolve_content", return_value=content):
+            r = self.client.get(
+                "/api/providers/atlantic/availability", params={"tmdb_id": "603", "type": "movie"}
+            )
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["provider"], "atlantic")
+        self.assertTrue(body["available"])
+        self.assertEqual([s["name"] for s in body["streams"]], ["Atlantic 1080p"])
+        self.assertIn("/play/hls/atlantic/", body["streams"][0]["url"])
+        self.assertEqual(atlantic.calls, 1)
+        self.assertEqual(vsembed.calls, 0)  # only the requested provider is probed
+
+    def test_provider_availability_unavailable_unknown_and_bad_requests(self):
+        content = ResolvedContent(
+            tmdb_id="603", imdb_id="tt0133093", title="The Matrix", media_type="movie"
+        )
+        with mock.patch.object(
+            server, "build_providers", return_value=[StubProvider("vsembed", "VsEmbed", 20, available=False)]
+        ), mock.patch.object(server, "resolve_content", return_value=content):
+            r = self.client.get(
+                "/api/providers/vsembed/availability", params={"tmdb_id": "603", "type": "movie"}
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertFalse(r.json()["available"])
+            self.assertEqual(r.json()["streams"], [])
+            # Disabled provider (not built from config) is unavailable, not an error.
+            r = self.client.get(
+                "/api/providers/atlantic/availability", params={"tmdb_id": "603", "type": "movie"}
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertFalse(r.json()["available"])
+        self.assertEqual(
+            self.client.get(
+                "/api/providers/nope/availability", params={"tmdb_id": "603", "type": "movie"}
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get("/api/providers/atlantic/availability", params={"type": "movie"}).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/providers/atlantic/availability",
+                params={"tmdb_id": "603", "type": "tv"},
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/providers/atlantic/availability",
+                params={"tmdb_id": "603", "type": "movie", "mode": "bogus"},
+            ).status_code,
+            400,
+        )
+
+    def test_provider_availability_download_mode_and_series(self):
+        content = ResolvedContent(
+            tmdb_id="1399", imdb_id="tt0944947", title="Breaking Bad",
+            media_type="series", season=1, episode=2,
+        )
+        with mock.patch.object(
+            server, "build_providers", return_value=[StubProvider("atlantic", "Atlantic", 10)]
+        ), mock.patch.object(server, "resolve_content", return_value=content) as resolve:
+            r = self.client.get(
+                "/api/providers/atlantic/availability",
+                params={"tmdb_id": "1399", "type": "tv", "season": 1, "episode": 2, "mode": "download"},
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("/play/download/atlantic/", r.json()["streams"][0]["url"])
+        resolve.assert_called_once_with("1399", "series", 1, 2)
+
+    def test_plugin_manifest_lists_one_entry_per_enabled_provider(self):
+        r = self.client.get("/plugin/manifest.json")
+        self.assertEqual(r.status_code, 200)
+        scrapers = r.json()["scrapers"]
+        self.assertEqual(
+            [(s["id"], s["filename"]) for s in scrapers],
+            [("oxarus-atlantic", "providers/atlantic.js"), ("oxarus-vsembed", "providers/vsembed.js")],
+        )
+        for scraper in scrapers:
+            self.assertEqual(scraper["supportedTypes"], ["movie", "tv"])
+            self.assertTrue(scraper["enabled"])
+
+    def test_provider_plugin_js_per_provider(self):
+        for provider_id in ("atlantic", "vsembed"):
+            r = self.client.get(f"/providers/{provider_id}.js")
+            self.assertEqual(r.status_code, 200, provider_id)
+            self.assertTrue(r.headers["content-type"].startswith("application/javascript"))
+            code = r.text
+            for marker in ("__BASE_URL__", "__API_KEY__", "__PROVIDER_ID__", "__PROVIDER_NAME__", "__AVAILABILITY_ENDPOINT__"):
+                self.assertNotIn(marker, code)
+            self.assertIn(f'"{provider_id}"', code)
+            self.assertIn(f"/api/providers/{provider_id}/availability", code)
+            self.assertIn("function getStreams(", code)
+            self.assertIn("module.exports = { getStreams: getStreams };", code)
+            # Hermes runtime constraints: Promise chains only, no relative imports.
+            self.assertNotIn("async", code)
+            self.assertNotIn("await", code)
+            self.assertNotIn("require(", code)
+            self.assertNotIn("import ", code)
+        self.assertEqual(self.client.get("/providers/nope.js").status_code, 404)
+        # Legacy localserver plugin is still served for existing installs.
+        self.assertEqual(self.client.get("/providers/localserver.js").status_code, 200)
+
+    def test_plugin_provider_js_alias_under_manifest_dir(self):
+        # Nuvio resolves the manifest's relative filename against the
+        # manifest URL, so /plugin/manifest.json -> /plugin/providers/{id}.js.
+        for provider_id in ("atlantic", "vsembed"):
+            alias = self.client.get(f"/plugin/providers/{provider_id}.js")
+            self.assertEqual(alias.status_code, 200, provider_id)
+            self.assertEqual(alias.text, self.client.get(f"/providers/{provider_id}.js").text)
+        self.assertEqual(self.client.get("/plugin/providers/nope.js").status_code, 404)
+
+    def test_series_id(self):
+        self._stubbed()
+        with mock.patch.object(
+            server,
+            "resolve_content",
+            return_value=ResolvedContent(
+                tmdb_id="1399",
+                imdb_id="tt0944947",
+                title="Breaking Bad",
+                media_type="series",
+                season=1,
+                episode=2,
+            ),
+        ) as resolve:
+            r = self.client.get("/stream/series/tt0944947:1:2.json")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["streams"])
+        resolve.assert_called_once_with("tt0944947", "series", 1, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

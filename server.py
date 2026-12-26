@@ -71,6 +71,8 @@ VIDEO_EXTS = {e.lower() for e in cfg["video_extensions"]}
 PARTIAL_SUFFIXES = {".part", ".tmp", ".crdownload", ".download", ".aria2", ".ytdl"}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+# Avoid recording expiring CDN signatures in routine HTTP logs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("nuvio-local")
 
 # --------------------------------------------------------------------------- #
@@ -266,13 +268,28 @@ def _extract_playlist_url(result: Any) -> str | None:
 _HLS_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0"
 
 
-def _hls_request_headers(referer: str | None, origin: str | None) -> dict[str, str]:
+def _hls_request_headers(
+    referer: str | None,
+    origin: str | None,
+    range_header: str | None = None,
+) -> dict[str, str]:
     headers = {"User-Agent": _HLS_USER_AGENT, "Accept": "*/*"}
     if referer:
         headers["Referer"] = referer
     if origin:
         headers["Origin"] = origin
+    if range_header:
+        headers["Range"] = range_header
     return headers
+
+
+def _hls_response_headers(upstream: httpx.Response) -> dict[str, str]:
+    headers = {"Cache-Control": "no-store"}
+    for name in ("accept-ranges", "content-range", "etag", "last-modified"):
+        if value := upstream.headers.get(name):
+            headers[name] = value
+    return headers
+
 
 
 def _same_site(host_a: str, host_b: str) -> bool:
@@ -1354,9 +1371,13 @@ async def hls(
             first = host_index.get(parsed.hostname, 0)
             order = [first] + [i for i in range(len(header_sets)) if i != first]
             upstream = None
+            range_header = request.headers.get("range")
             for index in order:
                 referer, origin = header_sets[index]
-                upstream = await client.get(upstream_url, headers=_hls_request_headers(referer, origin))
+                upstream = await client.get(
+                    upstream_url,
+                    headers=_hls_request_headers(referer, origin, range_header),
+                )
                 if upstream.status_code != 403:
                     host_index[parsed.hostname] = index
                     break
@@ -1381,7 +1402,10 @@ async def hls(
                 session["allowed_hosts"].add(target_parts.hostname)
                 upstream_url, parsed = target, target_parts
                 referer, origin = header_sets[host_index.get(parsed.hostname, order[0])]
-                upstream = await client.get(upstream_url, headers=_hls_request_headers(referer, origin))
+                upstream = await client.get(
+                    upstream_url,
+                    headers=_hls_request_headers(referer, origin, range_header),
+                )
     except httpx.HTTPError as exc:
         raise HTTPException(502, f"HLS source unreachable: {exc}") from exc
 
@@ -1389,7 +1413,7 @@ async def hls(
         return Response(
             upstream.content,
             status_code=upstream.status_code,
-            headers={"Cache-Control": "no-store"},
+            headers=_hls_response_headers(upstream),
         )
     if 300 <= upstream.status_code < 400:
         raise HTTPException(502, "HLS redirect rejected")
@@ -1403,8 +1427,9 @@ async def hls(
     if not is_playlist:
         return Response(
             upstream.content,
+            status_code=upstream.status_code,
             media_type=content_type or "application/octet-stream",
-            headers={"Cache-Control": "no-store"},
+            headers=_hls_response_headers(upstream),
         )
 
     text = upstream.content.decode("utf-8", errors="replace")

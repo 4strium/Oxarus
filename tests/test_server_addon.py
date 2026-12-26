@@ -41,6 +41,69 @@ class ServerAddonTests(unittest.TestCase):
         self.client = TestClient(server.app)
         server.probe_cache.clear()
 
+
+    def test_hls_proxy_forwards_range_and_preserves_partial_response(self):
+        session_id = "range-proxy-test"
+        server.hls_sessions[session_id] = {
+            "url": "https://cdn.example/original.m3u8",
+            "created": server.time.time(),
+            "last_access": server.time.time(),
+            "allowed_hosts": {"cdn.example"},
+            "header_sets": [("https://atlantic.bz/", "https://atlantic.bz")],
+            "host_header_index": {},
+        }
+        self.addCleanup(server.hls_sessions.pop, session_id, None)
+
+        responses = [
+            server.httpx.Response(
+                307,
+                headers={"Location": "https://cdn.example/media.bin?sig=next"},
+            ),
+            server.httpx.Response(
+                206,
+                content=b"abc",
+                headers={
+                    "Content-Type": "video/mp4",
+                    "Content-Range": "bytes 10-12/20",
+                    "Accept-Ranges": "bytes",
+                },
+            ),
+        ]
+
+        class FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                self.calls = []
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, *, headers):
+                self.calls.append((url, headers))
+                return responses.pop(0)
+
+        fake_client = FakeAsyncClient()
+        resource = server._encode_hls_resource(
+            "https://cdn.example/media.bin?sig=initial"
+        )
+        with mock.patch.object(
+            server.httpx, "AsyncClient", return_value=fake_client
+        ):
+            response = self.client.get(
+                f"/hls/{session_id}/{resource}", headers={"Range": "bytes=10-12"}
+            )
+
+        self.assertEqual(response.status_code, 206)
+        self.assertEqual(response.content, b"abc")
+        self.assertEqual(response.headers["content-range"], "bytes 10-12/20")
+        self.assertEqual(response.headers["accept-ranges"], "bytes")
+        self.assertEqual(len(fake_client.calls), 2)
+        self.assertTrue(
+            all(call_headers["Range"] == "bytes=10-12" for _, call_headers in fake_client.calls)
+        )
+
     def _stubbed(self):
         providers = [
             StubProvider("atlantic", "Atlantic", 10),

@@ -53,27 +53,36 @@ def _detect_quality_hint(*sources: str) -> str | None:
 
 async def _is_hls_playlist_response(response) -> bool:
     """Return whether a network response is an HLS playlist (.m3u8)."""
+    resource_type = response.request.resource_type
+    headers = response.headers
+    content_type = headers.get("content-type", "").lower()
+    raw_content_length = headers.get("content-length", "")
+    try:
+        content_length = int(raw_content_length)
+    except ValueError:
+        content_length = None
+
     path = response.url.lower().split("?", 1)[0]
     if path.endswith((".m3u8", ".m3u")) or "m3u8" in path.rsplit("/", 1)[-1]:
         return True
 
-    headers = response.headers
-    content_type = headers.get("content-type", "").lower()
     if "mpegurl" in content_type:
         return True
 
-    # Last resort: inspect the content for XHR/fetch requests whose URL has no
-    # extension (e.g. `/s?data=...`) and whose type is generic.
-    if response.request.resource_type not in ("xhr", "fetch", "media", "other"):
+    # Last resort: inspect generic responses, such as XHRs with no extension.
+    if resource_type not in ("xhr", "fetch", "media", "other"):
         return False
-    if content_type and not content_type.startswith(("text/plain", "application/octet-stream")):
+    if content_type and not content_type.startswith(
+        ("text/plain", "application/octet-stream")
+    ):
+        return False
+    if content_length is not None and content_length > 2_000_000:
         return False
     try:
-        if int(headers.get("content-length", "0")) > 2_000_000:
-            return False
         body = await response.body()
     except PlaywrightError:
         return False
+
     return body.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"#EXTM3U")
 
 
@@ -653,13 +662,16 @@ async def extract_video_stream(
         await browser_context.route(re.compile(r".*disable-devtool.*\.js.*"), bypass_anti_debugging)
 
         # 4. Intercept network requests to capture the video stream
+        marker_config = source.url_markers
+        markers = (marker_config,) if isinstance(marker_config, str) else marker_config
+
         async def intercept_network_response(response):
             nonlocal first_candidate_at
             if is_tracking_request(response.url):
                 return
 
-            markers = source.url_markers
-            if markers and not all(marker in response.url for marker in markers):
+            marker_match = all(marker in response.url for marker in markers)
+            if markers and not marker_match:
                 return
 
             try:
@@ -675,13 +687,17 @@ async def extract_video_stream(
                             label,
                         )
                     return
-                if response.status != 200 or len(playlist_candidates) >= 20:
+                if response.status != 200:
+                    return
+                if len(playlist_candidates) >= 20:
                     return
                 if not await _is_hls_playlist_response(response):
                     return
 
                 content = await response.text()
-                if not _is_valid_hls_text(content) or response.url in seen_playlist_urls:
+                if not _is_valid_hls_text(content):
+                    return
+                if response.url in seen_playlist_urls:
                     return
 
                 seen_playlist_urls.add(response.url)
@@ -707,7 +723,6 @@ async def extract_video_stream(
         browser_context.on("response", intercept_network_response)
 
         page = await browser_context.new_page()
-
         # 5. Automatically close popup windows (advertising pop-ups)
         async def close_popup_tabs(new_page):
             try:
@@ -731,11 +746,8 @@ async def extract_video_stream(
                 player_response.status,
                 _safe_url_label(video_player_url),
             )
-
-        # Initialize the player with a simulated click
         await asyncio.sleep(2)
         try:
-            # Click the center of the display area (1280x720 viewport -> center 640x360)
             await page.mouse.click(640, 360)
         except PlaywrightError as exc:
             log.warning(

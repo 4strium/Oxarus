@@ -47,27 +47,26 @@ CONTENT = ResolvedContent(
 
 class ProviderRegistryTests(unittest.TestCase):
     def test_provider_registration_drives_configuration_and_source_settings(self):
-        self.assertEqual(known_provider_ids(), ["atlantic", "vsembed"])
+        self.assertEqual(known_provider_ids(), ["atlantic"])
         configured = build_providers(
             {
                 "providers": [
-                    {"id": "vsembed", "name": "Embed", "priority": 5},
+                    {"id": "atlantic", "name": "Custom Atlantic", "priority": 5},
                     {"id": "unknown", "enabled": True},
-                    {"id": "vsembed", "priority": 1},
-                    {"id": "atlantic", "priority": "invalid"},
+                    {"id": "atlantic", "priority": 1},
                 ],
                 "addon": {"provider_timeout_seconds": 12},
             }
         )
 
-        self.assertEqual([provider.id for provider in configured], ["vsembed", "atlantic"])
-        self.assertEqual([provider.priority for provider in configured], [5, 10])
-        self.assertEqual([provider.name for provider in configured], ["Embed", "Atlantic"])
-        self.assertEqual([provider.timeout_seconds for provider in configured], [12, 12])
-        source = provider_source_config("vsembed")
-        self.assertFalse(source.tmdb_supported)
-        self.assertFalse(source.hls_referer)
-        self.assertEqual(source.url_markers, (".m3u8", "token="))
+        self.assertEqual([provider.id for provider in configured], ["atlantic"])
+        self.assertEqual([provider.priority for provider in configured], [5])
+        self.assertEqual([provider.name for provider in configured], ["Custom Atlantic"])
+        self.assertEqual([provider.timeout_seconds for provider in configured], [12])
+        source = provider_source_config("atlantic")
+        self.assertTrue(source.tmdb_supported)
+        self.assertTrue(source.hls_referer)
+        self.assertEqual(source.url_markers, ())
 
 
 class PlayTokenTests(unittest.TestCase):

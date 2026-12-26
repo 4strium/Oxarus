@@ -6,8 +6,7 @@
   "api_key": "",
   "stream_provider": "atlantic",
   "providers": [
-    { "id": "atlantic", "name": "Atlantic", "enabled": true, "priority": 10 },
-    { "id": "vsembed", "name": "VsEmbed", "enabled": true, "priority": 20 }
+    { "id": "atlantic", "name": "Atlantic", "enabled": true, "priority": 10 }
   ],
   "addon": {
     "id": "com.oxarus.providers",

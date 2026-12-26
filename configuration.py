@@ -36,7 +36,6 @@ DEFAULTS: dict[str, Any] = {
     "stream_provider": "atlantic",
     "providers": [
         {"id": "atlantic", "name": "Atlantic", "enabled": True, "priority": 10},
-        {"id": "vsembed", "name": "VsEmbed", "enabled": True, "priority": 20},
     ],
     "addon": {
         "id": "com.oxarus.providers",

@@ -118,7 +118,7 @@ class ServerAddonTests(unittest.TestCase):
     def _stubbed(self):
         providers = [
             StubProvider("atlantic", "Atlantic", 10),
-            StubProvider("vsembed", "VsEmbed", 20, available=False, quality="720p"),
+            StubProvider("backup", "Backup", 20, available=False, quality="720p"),
         ]
         content = ResolvedContent(
             tmdb_id="603", imdb_id="tt0133093", title="The Matrix", media_type="movie"
@@ -161,7 +161,7 @@ class ServerAddonTests(unittest.TestCase):
         r = self.client.get("/stream/movie/tt0133093.json")
         self.assertEqual(r.status_code, 200)
         streams = r.json()["streams"]
-        self.assertEqual(len(streams), 1)  # vsembed unavailable
+        self.assertEqual(len(streams), 1)  # backup unavailable
         self.assertEqual(streams[0]["name"], "Atlantic 1080p")
         self.assertIn("/play/hls/atlantic/", streams[0]["url"])
         # A second provider becomes available -> two labelled entries, no duplicates.
@@ -171,12 +171,12 @@ class ServerAddonTests(unittest.TestCase):
             "build_providers",
             return_value=[
                 StubProvider("atlantic", "Atlantic", 10),
-                StubProvider("vsembed", "VsEmbed", 20, quality="720p"),
+                StubProvider("backup", "Backup", 20, quality="720p"),
             ],
         ):
             streams = self.client.get("/stream/movie/tt0133093.json").json()["streams"]
         self.assertEqual(
-            [s["name"] for s in streams], ["Atlantic 1080p", "VsEmbed 720p"]
+            [s["name"] for s in streams], ["Atlantic 1080p", "Backup 720p"]
         )
         self.assertEqual(len({s["url"] for s in streams}), 2)
 
@@ -398,11 +398,11 @@ class ServerAddonTests(unittest.TestCase):
 
     def test_provider_availability_probes_only_requested_provider(self):
         atlantic = StubProvider("atlantic", "Atlantic", 10)
-        vsembed = StubProvider("vsembed", "VsEmbed", 20, available=False)
+        backup = StubProvider("backup", "Backup", 20, available=False)
         content = ResolvedContent(
             tmdb_id="603", imdb_id="tt0133093", title="The Matrix", media_type="movie"
         )
-        with mock.patch.object(server, "build_providers", return_value=[atlantic, vsembed]), \
+        with mock.patch.object(server, "build_providers", return_value=[atlantic, backup]), \
                 mock.patch.object(server, "resolve_content", return_value=content):
             r = self.client.get(
                 "/api/providers/atlantic/availability", params={"tmdb_id": "603", "type": "movie"}
@@ -414,22 +414,27 @@ class ServerAddonTests(unittest.TestCase):
         self.assertEqual([s["name"] for s in body["streams"]], ["Atlantic 1080p"])
         self.assertIn("/play/hls/atlantic/", body["streams"][0]["url"])
         self.assertEqual(atlantic.calls, 1)
-        self.assertEqual(vsembed.calls, 0)  # only the requested provider is probed
+        self.assertEqual(backup.calls, 0)  # only the requested provider is probed
 
     def test_provider_availability_unavailable_unknown_and_bad_requests(self):
         content = ResolvedContent(
             tmdb_id="603", imdb_id="tt0133093", title="The Matrix", media_type="movie"
         )
         with mock.patch.object(
-            server, "build_providers", return_value=[StubProvider("vsembed", "VsEmbed", 20, available=False)]
+            server,
+            "build_providers",
+            return_value=[StubProvider("atlantic", "Atlantic", 10, available=False)],
         ), mock.patch.object(server, "resolve_content", return_value=content):
             r = self.client.get(
-                "/api/providers/vsembed/availability", params={"tmdb_id": "603", "type": "movie"}
+                "/api/providers/atlantic/availability", params={"tmdb_id": "603", "type": "movie"}
             )
             self.assertEqual(r.status_code, 200)
             self.assertFalse(r.json()["available"])
             self.assertEqual(r.json()["streams"], [])
-            # Disabled provider (not built from config) is unavailable, not an error.
+
+        # Disabled provider (not built from config) is unavailable, not an error.
+        with mock.patch.object(server, "build_providers", return_value=[]), \
+                mock.patch.object(server, "resolve_content", return_value=content):
             r = self.client.get(
                 "/api/providers/atlantic/availability", params={"tmdb_id": "603", "type": "movie"}
             )
@@ -482,7 +487,7 @@ class ServerAddonTests(unittest.TestCase):
         scrapers = r.json()["scrapers"]
         self.assertEqual(
             [(s["id"], s["filename"]) for s in scrapers],
-            [("oxarus-atlantic", "providers/atlantic.js"), ("oxarus-vsembed", "providers/vsembed.js")],
+            [("oxarus-atlantic", "providers/atlantic.js")],
         )
         for scraper in scrapers:
             self.assertEqual(scraper["supportedTypes"], ["movie", "tv"])
@@ -490,15 +495,15 @@ class ServerAddonTests(unittest.TestCase):
 
     def test_plugin_uses_configured_name_for_disabled_provider(self):
         providers = [
-            {"id": "vsembed", "name": "Configured Embed", "enabled": False}
+            {"id": "atlantic", "name": "Configured Atlantic", "enabled": False}
         ]
         with mock.patch.dict(server.cfg, {"providers": providers}):
-            response = self.client.get("/providers/vsembed.js")
+            response = self.client.get("/providers/atlantic.js")
         self.assertEqual(response.status_code, 200)
-        self.assertIn('"Configured Embed"', response.text)
+        self.assertIn('"Configured Atlantic"', response.text)
 
     def test_provider_plugin_js_per_provider(self):
-        for provider_id in ("atlantic", "vsembed"):
+        for provider_id in ("atlantic",):
             r = self.client.get(f"/providers/{provider_id}.js")
             self.assertEqual(r.status_code, 200, provider_id)
             self.assertTrue(r.headers["content-type"].startswith("application/javascript"))
@@ -521,7 +526,7 @@ class ServerAddonTests(unittest.TestCase):
     def test_plugin_provider_js_alias_under_manifest_dir(self):
         # Nuvio resolves the manifest's relative filename against the
         # manifest URL, so /plugin/manifest.json -> /plugin/providers/{id}.js.
-        for provider_id in ("atlantic", "vsembed"):
+        for provider_id in ("atlantic",):
             alias = self.client.get(f"/plugin/providers/{provider_id}.js")
             self.assertEqual(alias.status_code, 200, provider_id)
             self.assertEqual(alias.text, self.client.get(f"/providers/{provider_id}.js").text)

@@ -70,8 +70,7 @@ Edit `config.json` for the rest:
   "hls_debug": false,
   "stream_provider": "atlantic",
   "providers": [
-    { "id": "atlantic", "enabled": true, "priority": 10 },
-    { "id": "vsembed", "enabled": true, "priority": 20 }
+    { "id": "atlantic", "enabled": true, "priority": 10 }
   ],
   "addon": {
     "id": "com.oxarus.providers",
@@ -96,10 +95,9 @@ Edit `config.json` for the rest:
 - `public_url`: the address Nuvio can reach, e.g.
   `http://192.168.1.25:9500`, when Nuvio runs on another device.
 - `providers`: the providers the addon checks, lowest `priority` first.
-  Known ids are `atlantic` (higher quality) and `vsembed` (lower bitrate,
-  faster streaming). Set `enabled` to `false` to hide a provider. If
-  `providers` is absent, `stream_provider` is used as a single-provider
-  fallback.
+  The currently registered id is `atlantic`. Set `enabled` to `false` to hide
+  a provider. If `providers` is absent, `stream_provider` is used as a
+  single-provider fallback.
 - `addon`: manifest metadata (`id`, `version`, `name`, `description`),
   and timeout/TTL settings in seconds. Per-provider probing
   is capped by `provider_timeout_seconds`; one slow or broken provider never
@@ -129,8 +127,8 @@ Add `http://your-computer:9500/plugin/manifest.json` to Nuvio (replace `your-com
 ### Per-provider plugins
 
 The plugin manifest at `/plugin/manifest.json` lists one Nuvio plugin per
- enabled provider (`oxarus-atlantic`, `oxarus-vsembed`, …). Each plugin is
- served, generated from `provider/provider.template.js`, at
+enabled provider (for example, `oxarus-atlantic`). Each plugin is served,
+generated from `provider/provider.template.js`, at
  `/providers/{provider}.js` (also aliased under `/plugin/providers/{provider}.js`,
  where Nuvio resolves the manifest's relative filename) and only asks the
  server about its own provider:

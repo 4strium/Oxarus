@@ -10,7 +10,6 @@ from providers.base import (
     ProviderSource,
     ResolvedContent,
 )
-from providers.vsembed import VsEmbedProvider
 
 __all__ = [
     "AtlanticProvider",
@@ -19,17 +18,13 @@ __all__ = [
     "Provider",
     "ProviderSource",
     "ResolvedContent",
-    "VsEmbedProvider",
     "build_providers",
     "known_provider_ids",
     "provider_name",
     "provider_source_config",
 ]
 
-_PROVIDER_TYPES: tuple[type[BaseProvider], ...] = (
-    AtlanticProvider,
-    VsEmbedProvider,
-)
+_PROVIDER_TYPES: tuple[type[BaseProvider], ...] = (AtlanticProvider,)
 _PROVIDER_CLASSES = {provider.id: provider for provider in _PROVIDER_TYPES}
 
 

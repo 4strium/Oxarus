@@ -318,6 +318,8 @@ def _run_download(
     *,
     stream_only: bool,
     provider: str | None = None,
+    quality: str | None = None,
+    audio_group: str | None = None,
 ) -> Any:
     """Run in a dedicated thread with its own asyncio loop,
     exactly like asyncio.run(extract_video_stream(...))."""
@@ -333,6 +335,9 @@ def _run_download(
     }
     if ctype == "tv":
         kwargs.update(season=season, episode=episode)
+    if quality is not None:
+        kwargs["quality"] = quality
+        kwargs["audio_group"] = audio_group
     result = fn(**kwargs)
     if asyncio.iscoroutine(result):
         result = asyncio.run(result)
@@ -388,11 +393,26 @@ def locate_file(result: Any, before: dict, started: float) -> Path | None:
 
 
 class Job:
-    def __init__(self, job_key: str, content_key: str, mode: str, provider: str | None = None):
+    def __init__(
+        self,
+        job_key: str,
+        content_key: str,
+        mode: str,
+        provider: str | None = None,
+        *,
+        requested_quality: str | None = None,
+        variant_selection: bool = False,
+        audio_group: str | None = None,
+        library_key: str | None = None,
+    ):
         self.job_key = job_key
         self.content_key = content_key
         self.mode = mode  # "hls" | "download"
         self.provider = provider or cfg.get("stream_provider", "atlantic")
+        self.requested_quality = requested_quality
+        self.variant_selection = variant_selection
+        self.audio_group = audio_group
+        self.library_key = library_key or content_key
         self.status = "queued"  # queued | downloading | ready | failed
         self.error: str | None = None
         self.source_url: str | None = None
@@ -506,10 +526,11 @@ def _hls_codec_labels(codecs: str) -> tuple[str | None, list[str]]:
 
 
 async def _probe_hls(playlist_url: str, provider: str | None = None) -> dict[str, Any]:
-    """Validate an HLS playlist and return its media details and playable URL."""
+    """Validate an HLS playlist and retain its reachable master variants."""
     info: dict[str, Any] = {
         "quality": detect_hls_quality(playlist_url),
         "_source_url": playlist_url,
+        "variants": [],
     }
     provider_id = provider or cfg.get("stream_provider", "atlantic")
     header_sets = hls_header_sets(playlist_url, provider_id)
@@ -541,23 +562,41 @@ async def _probe_hls(playlist_url: str, provider: str | None = None) -> dict[str
                 if not working_variants:
                     raise RuntimeError("HLS master has no reachable media variants.")
 
-                selected_variant, media_text = working_variants[0]
-                healthy_heights = sorted(
-                    {item[0]["height"] for item in working_variants if item[0]["height"]},
-                    reverse=True,
+                selected_variant, media_text = max(
+                    working_variants,
+                    key=lambda item: (
+                        item[0]["height"] or 0,
+                        item[0]["bandwidth"] or 0,
+                    ),
                 )
-                info["qualities"] = [
-                    "4K" if height >= 2000 else f"{height}p"
-                    for height in healthy_heights
-                ]
-                if len(working_variants) < len(variants):
-                    height = selected_variant["height"]
-                    info["_source_url"] = selected_variant["url"]
-                    info["quality"] = (
-                        ("4K" if height >= 2000 else f"{height}p")
-                        if height
-                        else detect_hls_quality(selected_variant["url"])
+                quality_variants = []
+                for variant, _ in working_variants:
+                    height = variant["height"]
+                    quality = (
+                        "4K" if height >= 2160 else f"{height}p"
+                    ) if height else detect_hls_quality(variant["url"])
+                    quality_variants.append({
+                        "url": variant["url"],
+                        "quality": quality or "Auto",
+                        "height": height,
+                        "bandwidth": variant["bandwidth"],
+                        "codecs": variant["codecs"],
+                        "audio_group": variant["audio_group"],
+                        "audio_url": variant["audio_url"],
+                    })
+                info["variants"] = quality_variants
+                info["qualities"] = list(dict.fromkeys(
+                    item["quality"]
+                    for item in sorted(
+                        quality_variants,
+                        key=lambda item: item["height"] or 0,
+                        reverse=True,
                     )
+                ))
+                info["quality"] = next(
+                    (item["quality"] for item in quality_variants if item["url"] == selected_variant["url"] and item["audio_group"] == selected_variant["audio_group"]),
+                    info["quality"],
+                )
                 video, audio = _hls_codec_labels(selected_variant["codecs"])
                 info["video_codec"] = video
                 info["audio"] = audio
@@ -621,6 +660,8 @@ async def _run_job(
                 episode,
                 stream_only=(job.mode == "hls"),
                 provider=job.provider,
+                quality=job.requested_quality if job.variant_selection else None,
+                audio_group=job.audio_group if job.variant_selection else None,
             )
 
             if job.mode == "hls":
@@ -632,9 +673,13 @@ async def _run_job(
                 job.source_url = job.media.pop("_source_url", playlist_url)
                 probed_quality = job.media.get("quality")
                 job.quality = (
-                    result_quality
-                    if result_quality and probed_quality in (None, "Auto", "Unknown")
-                    else probed_quality or result_quality
+                    job.requested_quality
+                    if job.variant_selection
+                    else (
+                        result_quality
+                        if result_quality and probed_quality in (None, "Auto", "Unknown")
+                        else probed_quality or result_quality
+                    )
                 )
                 if isinstance(result, dict) and isinstance(result.get("filename"), str):
                     filename = result["filename"].strip()
@@ -652,7 +697,7 @@ async def _run_job(
                     "Download finished but no mp4/mkv file was found. "
                     "Check 'download_dir' in config.json or return the path from your function."
                 )
-            job.entry = library.put(job.content_key, path, title)
+            job.entry = library.put(job.library_key, path, title)
             await ensure_entry_media(job.entry)
             result_quality = result.get("quality") if isinstance(result, dict) else None
             result_filename = result.get("filename") if isinstance(result, dict) else None
@@ -669,6 +714,18 @@ async def _run_job(
             job.event.set()
 
 
+def _variant_cache_key(
+    content_key: str,
+    provider: str,
+    quality: str | None,
+    audio_group: str | None,
+) -> str:
+    return (
+        f"{content_key}:provider:{provider}:quality:{addon_module.slug_quality(quality)}"
+        f":audio:{addon_module.slug_quality(audio_group)}"
+    )
+
+
 def ensure_job(
     content_key: str,
     mode: str,
@@ -678,16 +735,37 @@ def ensure_job(
     episode: int | None,
     title: str,
     provider: str | None = None,
+    *,
+    quality: str | None = None,
+    variant_selection: bool = False,
+    audio_group: str | None = None,
 ) -> Job:
     provider = provider or cfg.get("stream_provider", "atlantic")
-    job_key = f"{mode}:{provider}:{content_key}"
+    selection_suffix = ""
+    library_key = content_key
+    if variant_selection:
+        quality_slug = addon_module.slug_quality(quality)
+        audio_slug = addon_module.slug_quality(audio_group)
+        selection_suffix = f":variant:{quality_slug}:{audio_slug}"
+        if mode == "download":
+            library_key = _variant_cache_key(content_key, provider, quality, audio_group)
+    job_key = f"{mode}:{provider}:{content_key}{selection_suffix}"
     job = jobs.get(job_key)
     if job:
         if job.status in ("queued", "downloading"):
             return job
         if job.status == "failed" and time.time() - (job.finished or 0) < cfg["retry_cooldown_seconds"]:
             return job
-    job = Job(job_key=job_key, content_key=content_key, mode=mode, provider=provider)
+    job = Job(
+        job_key=job_key,
+        content_key=content_key,
+        mode=mode,
+        provider=provider,
+        requested_quality=quality if variant_selection else None,
+        variant_selection=variant_selection,
+        audio_group=audio_group if variant_selection else None,
+        library_key=library_key,
+    )
     jobs[job_key] = job
     job.task = asyncio.create_task(_run_job(job, tmdb_id, ctype, season, episode, title))
     return job
@@ -863,16 +941,205 @@ def _stream_filename(title: str, extension: str = ".mp4") -> str:
     return f"{filename or 'video'}{extension}"
 
 
-def register_hls_session(playlist_url: str, provider: str, request: Request) -> str:
+def _hls_tag_attribute(line: str, name: str) -> str | None:
+    match = re.search(rf'(?:^|[:,]){re.escape(name)}=(?:"([^"]*)"|([^,]*))', line)
+    if not match:
+        return None
+    return (match.group(1) if match.group(1) is not None else match.group(2)).strip()
+
+
+def _hls_variant_quality(variant: dict[str, Any] | None) -> str:
+    if not isinstance(variant, dict):
+        return "Auto"
+    quality = variant.get("quality")
+    if isinstance(quality, str) and quality:
+        return quality
+    height = variant.get("height")
+    if isinstance(height, int) and height > 0:
+        return "4K" if height >= 2160 else f"{height}p"
+    url = variant.get("url")
+    match = re.search(r"(\d{3,4})p", url.lower()) if isinstance(url, str) else None
+    if match:
+        value = int(match.group(1))
+        return "4K" if value >= 2160 else f"{value}p"
+    return "Auto"
+
+
+def _variant_quality_filter(
+    variants: list[dict[str, Any]] | None,
+    selected_variant: dict[str, Any] | None,
+) -> set[tuple[str, str | None]]:
+    candidates = [selected_variant] if selected_variant is not None else (variants or [])
+    return {
+        (_hls_variant_quality(variant), variant.get("audio_group"))
+        for variant in candidates
+        if isinstance(variant, dict)
+        and (
+            variant.get("audio_group") is None
+            or isinstance(variant.get("audio_group"), str)
+        )
+    }
+
+
+def _filter_hls_master(
+    text: str,
+    master_url: str,
+    allowed_variants: set[tuple[str, str | None]],
+    allowed_qualities: set[tuple[str, str | None]] | None = None,
+    *,
+    selected_quality: str | None = None,
+    selected_audio_group: str | None = None,
+) -> str:
+    """Filter validated variants, tolerating refreshed CDN signatures."""
+    lines = text.splitlines(keepends=True)
+    allowed_qualities = allowed_qualities or set()
+    variants_by_identity = {
+        (variant["url"], variant["audio_group"]): variant
+        for variant in hls_master_variants(text, master_url)
+    }
+    allowed_audio_groups = {
+        group
+        for _, group in (allowed_qualities or allowed_variants)
+        if group
+    }
+    output: list[str] = []
+    matched: set[tuple[str, str | None]] = set()
+    selected_matched = False
+    index = 0
+
+    while index < len(lines):
+        line = lines[index]
+        stripped = line.strip()
+        if stripped.startswith("#EXT-X-MEDIA:") and _hls_tag_attribute(stripped, "TYPE") == "AUDIO":
+            group = _hls_tag_attribute(stripped, "GROUP-ID")
+            if allowed_audio_groups and group not in allowed_audio_groups:
+                index += 1
+                continue
+
+        if not stripped.startswith("#EXT-X-STREAM-INF:"):
+            output.append(line)
+            index += 1
+            continue
+
+        uri_index = index + 1
+        while uri_index < len(lines) and (
+            not lines[uri_index].strip() or lines[uri_index].lstrip().startswith("#")
+        ):
+            uri_index += 1
+        if uri_index >= len(lines):
+            output.append(line)
+            index += 1
+            continue
+
+        uri = lines[uri_index].strip()
+        group = _hls_tag_attribute(stripped, "AUDIO") or None
+        identity = (urljoin(master_url, uri), group)
+        variant = variants_by_identity.get(identity)
+        quality = _hls_variant_quality(variant)
+        if selected_quality is not None:
+            keep = (
+                not selected_matched
+                and quality == selected_quality
+                and group == selected_audio_group
+            )
+        else:
+            keep = identity in allowed_variants or (quality, group) in allowed_qualities
+        if keep:
+            output.extend(lines[index : uri_index + 1])
+            matched.add(identity)
+            selected_matched = selected_matched or selected_quality is not None
+        index = uri_index + 1
+
+    if not matched:
+        available = sorted(
+            {
+                (_hls_variant_quality(variant), variant.get("audio_group"))
+                for variant in variants_by_identity.values()
+            },
+            key=lambda item: (item[0], item[1] or ""),
+        )
+        log.warning(
+            "HLS master variant filter found no match: selected_quality=%s audio_group=%s available=%s",
+            selected_quality,
+            selected_audio_group,
+            available,
+        )
+        raise HTTPException(502, "No validated HLS variant remains in the master playlist.")
+    return "".join(output)
+
+
+def _variant_filter(
+    variants: list[dict[str, Any]] | None,
+    selected_variant: dict[str, Any] | None,
+) -> set[tuple[str, str | None]]:
+    candidates = [selected_variant] if selected_variant is not None else (variants or [])
+    result = set()
+    for variant in candidates:
+        if not isinstance(variant, dict):
+            continue
+        url = variant.get("url")
+        audio_group = variant.get("audio_group")
+        if (
+            isinstance(url, str)
+            and is_safe_hls_url(url)
+            and (audio_group is None or isinstance(audio_group, str))
+        ):
+            result.add((url, audio_group))
+    return result
+
+
+def _find_hls_variant(
+    variants: list[dict[str, Any]] | None,
+    quality: str,
+    audio_group: str | None,
+) -> dict[str, Any] | None:
+    for variant in variants or []:
+        if not isinstance(variant, dict) or variant.get("quality") != quality:
+            continue
+        if variant.get("audio_group") == audio_group:
+            return variant
+    return None
+
+
+def register_hls_session(
+    playlist_url: str,
+    provider: str,
+    request: Request,
+    *,
+    variants: list[dict[str, Any]] | None = None,
+    selected_variant: dict[str, Any] | None = None,
+) -> str:
     """Register a proxied HLS session and return its /hls/... URL."""
+    variant_filter = _variant_filter(variants, selected_variant)
+    quality_filter = _variant_quality_filter(variants, selected_variant)
+    if selected_variant is not None and (not variant_filter or not quality_filter):
+        raise HTTPException(502, "Selected HLS quality is not safely playable")
+    selected_quality = (
+        _hls_variant_quality(selected_variant)
+        if selected_variant is not None
+        else None
+    )
+    selected_audio_group = (
+        selected_variant.get("audio_group")
+        if selected_variant is not None
+        else None
+    )
+    selection_key = "|".join(
+        f"{url}::{group or ''}"
+        for url, group in sorted(variant_filter, key=lambda item: (item[0], item[1] or ""))
+    )
     session_id = hashlib.sha256(
-        f"{provider}:{playlist_url}".encode()
+        f"{provider}:{playlist_url}:{selection_key}".encode()
     ).hexdigest()[:24]
     hls_sessions[session_id] = {
         "url": playlist_url,
         "created": time.time(),
         "last_access": time.time(),
         "allowed_hosts": {urlsplit(playlist_url).hostname},
+        "variant_filter": variant_filter or None,
+        "variant_quality_filter": quality_filter or None,
+        "selected_quality": selected_quality,
+        "selected_audio_group": selected_audio_group,
         # Header sets (referer, origin) to try; the successful one is cached per host.
         "header_sets": hls_header_sets(playlist_url, provider),
         "host_header_index": {},
@@ -886,7 +1153,12 @@ def register_hls_session(playlist_url: str, provider: str, request: Request) -> 
 def build_hls_stream(job: Job, request: Request, title: str, provider: str | None = None) -> list[dict]:
     if not job.source_url:
         return []
-    url = register_hls_session(job.source_url, provider or job.provider, request)
+    url = register_hls_session(
+        job.source_url,
+        provider or job.provider,
+        request,
+        variants=job.media.get("variants"),
+    )
     media = job.media or {}
     filename = job.filename or _stream_filename(title, ".m3u8")
     quality = job.quality or detect_hls_quality(job.source_url)
@@ -1318,18 +1590,96 @@ async def _serve_play(request: Request, provider: str, token: str, expected_mode
     if ctype == "tv" and content.season is not None and content.episode is not None:
         display_title = f"{content.title} S{content.season:02d}E{content.episode:02d}"
     content_key = make_key(content.imdb_id or content.tmdb_id, ctype, content.season, content.episode)
+    variant_selection = payload.get("variant_selection", False)
+    quality = payload.get("quality") if variant_selection else None
+    audio_group = payload.get("audio_group") if variant_selection else None
+    if variant_selection and not quality:
+        raise HTTPException(400, "Selected video quality is missing")
+
     if expected_mode == "hls":
         probe = probe_cache.get(addon_module.probe_cache_key(provider, content))
         if probe is not None and getattr(probe, "available", False) and getattr(probe, "playlist_url", None):
-            return RedirectResponse(register_hls_session(probe.playlist_url, provider, request), status_code=307)
-        job = ensure_job(content_key, "hls", content.tmdb_id, ctype, content.season, content.episode, display_title, provider=provider)
+            variants = getattr(probe, "variants", [])
+            selected_variant = (
+                _find_hls_variant(variants, quality, audio_group)
+                if variant_selection
+                else None
+            )
+            if variant_selection and selected_variant is None:
+                raise HTTPException(502, f"Selected quality {quality} is no longer available")
+            return RedirectResponse(
+                register_hls_session(
+                    probe.playlist_url,
+                    provider,
+                    request,
+                    variants=variants,
+                    selected_variant=selected_variant,
+                ),
+                status_code=307,
+            )
+        job = ensure_job(
+            content_key,
+            "hls",
+            content.tmdb_id,
+            ctype,
+            content.season,
+            content.episode,
+            display_title,
+            provider=provider,
+            quality=quality,
+            variant_selection=variant_selection,
+            audio_group=audio_group,
+        )
         await _await_play_job(job)
         if job.status != "ready" or not job.source_url:
             raise HTTPException(502, job.error or "HLS capture failed")
-        return RedirectResponse(register_hls_session(job.source_url, provider, request), status_code=307)
-    job = ensure_job(content_key, "download", content.tmdb_id, ctype, content.season, content.episode, display_title, provider=provider)
+        variants = job.media.get("variants", [])
+        selected_variant = (
+            _find_hls_variant(variants, quality, audio_group)
+            if variant_selection
+            else None
+        )
+        if variant_selection and selected_variant is None:
+            raise HTTPException(502, f"Selected quality {quality} is no longer available")
+        return RedirectResponse(
+            register_hls_session(
+                job.source_url,
+                provider,
+                request,
+                variants=variants,
+                selected_variant=selected_variant,
+            ),
+            status_code=307,
+        )
+
+    library_key = (
+        _variant_cache_key(content_key, provider, quality, audio_group)
+        if variant_selection
+        else content_key
+    )
+    entry = library.get(library_key) if variant_selection else None
+    if entry:
+        path = Path(entry["path"])
+        url = f"{base_url(request)}/media/{entry['id']}/{quote(path.name)}"
+        if cfg["api_key"]:
+            url += f"?key={quote(cfg['api_key'])}"
+        return RedirectResponse(url, status_code=307)
+
+    job = ensure_job(
+        content_key,
+        "download",
+        content.tmdb_id,
+        ctype,
+        content.season,
+        content.episode,
+        display_title,
+        provider=provider,
+        quality=quality,
+        variant_selection=variant_selection,
+        audio_group=audio_group,
+    )
     await _await_play_job(job)
-    entry = job.entry or (library.get(content_key) if job.status == "ready" else None)
+    entry = job.entry or (library.get(job.library_key) if job.status == "ready" else None)
     if job.status != "ready" or not entry:
         raise HTTPException(502, job.error or "Download failed")
     path = Path(entry["path"])
@@ -1716,6 +2066,16 @@ async def hls(
         )
 
     text = upstream.content.decode("utf-8", errors="replace")
+    variant_filter = session.get("variant_filter")
+    if variant_filter and "#EXT-X-STREAM-INF:" in text:
+        text = _filter_hls_master(
+            text,
+            upstream_url,
+            variant_filter,
+            session.get("variant_quality_filter"),
+            selected_quality=session.get("selected_quality"),
+            selected_audio_group=session.get("selected_audio_group"),
+        )
 
     # Atlantic uses several CDNs/domains for child playlists and segments.
     # They become authorized only after appearing in a playlist from an

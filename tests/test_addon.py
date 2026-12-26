@@ -86,11 +86,17 @@ class ConfigCodecTests(unittest.TestCase):
                 "imdb_id": "tt0133093",
                 "media_type": "movie",
                 "mode": "hls",
+                "quality": "872p",
+                "variant_selection": True,
+                "audio_group": "stereo",
             },
             "s",
         )
         decoded = addon.decode_play_token(token, "s")
         self.assertEqual(decoded["provider"], "atlantic")
+        self.assertEqual(decoded["quality"], "872p")
+        self.assertTrue(decoded["variant_selection"])
+        self.assertEqual(decoded["audio_group"], "stereo")
         self.assertIsNone(addon.decode_config(token, "s"))
         config = addon.encode_config({"providers": ["atlantic"]}, "s")
         self.assertIsNone(addon.decode_play_token(config, "s"))
@@ -194,6 +200,93 @@ class CollectStreamsTests(unittest.TestCase):
     def test_dedup_by_url(self):
         stream = {"url": "http://x/1", "name": "A"}
         self.assertEqual(addon.dedup_streams([stream, dict(stream)]), [stream])
+
+    def test_exposes_each_quality_once_and_signs_only_the_selection(self):
+        provider = StubProvider(
+            "atlantic",
+            "Atlantic",
+            10,
+            result=ProbeResult(
+                available=True,
+                playlist_url="https://stream.example/master.m3u8?sig=master-secret",
+                quality="872p",
+                variants=[
+                    {
+                        "url": "https://cdn.example/video_872p.m3u8?sig=872-secret",
+                        "quality": "872p",
+                        "height": 872,
+                        "audio_group": "stereo",
+                    },
+                    {
+                        "url": "https://cdn.example/video_872p.m3u8?sig=surround-secret",
+                        "quality": "872p",
+                        "height": 872,
+                        "audio_group": "surround",
+                    },
+                    {
+                        "url": "https://cdn.example/video_1744p.m3u8?sig=1744-secret",
+                        "quality": "1744p",
+                        "height": 1744,
+                        "width": 3838,
+                        "pixel_height": 1744,
+                        "resolution": "3838x1744",
+                        "bandwidth": 12_500_000,
+                        "codecs": "hvc1.2.4.L153,ec-3",
+                        "audio_group": "stereo",
+                        "audio_name": "English Stereo",
+                        "audio_channels": "2",
+                        "audio_language": "en",
+                    },
+                    {
+                        "url": "https://cdn.example/video_580p.m3u8?sig=580-secret",
+                        "quality": "580p",
+                        "height": 580,
+                        "audio_group": "stereo",
+                    },
+                ],
+            ),
+        )
+        streams = asyncio.run(
+            addon.collect_streams(
+                [provider],
+                CONTENT,
+                cache=addon.ProbeCache(),
+                base_url="http://srv:9500",
+                mode="hls",
+                secret="secret",
+            )
+        )
+
+        self.assertEqual(
+            [stream["name"] for stream in streams],
+            ["Atlantic 1744p", "Atlantic 872p", "Atlantic 580p"],
+        )
+        self.assertEqual(len(streams), 3)
+        for stream, quality in zip(streams, ("1744p", "872p", "580p")):
+            self.assertEqual(stream["resolution"], quality)
+            self.assertEqual(stream["height"], int(quality[:-1]))
+            self.assertIn(quality, stream["title"])
+            self.assertIn(quality, stream["description"])
+            token = stream["url"].rsplit("/", 1)[1]
+            payload = addon.decode_play_token(token, "secret")
+            self.assertEqual(payload["quality"], quality)
+            self.assertTrue(payload["variant_selection"])
+            self.assertEqual(payload["audio_group"], "stereo")
+            self.assertNotIn("cdn.example", token)
+            self.assertNotIn("sig=", token)
+
+        highest = streams[0]
+        self.assertEqual(highest["dimensions"], "3838x1744")
+        self.assertEqual(highest["width"], 3838)
+        self.assertEqual(highest["pixel_height"], 1744)
+        self.assertEqual(highest["video_codec"], "H.265")
+        self.assertEqual(highest["audio"], ["E-AC-3 2.0 EN"])
+        self.assertEqual(highest["bitrate"], "12.5 Mb/s")
+        self.assertEqual(
+            highest["available_qualities"], ["1744p", "872p", "580p"]
+        )
+        self.assertIn("H.265", highest["title"])
+        self.assertIn("E-AC-3 2.0 EN", highest["description"])
 
 
 if __name__ == "__main__":

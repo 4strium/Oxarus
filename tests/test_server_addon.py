@@ -15,13 +15,23 @@ from providers.base import ProbeResult, ResolvedContent
 
 
 class StubProvider:
-    def __init__(self, provider_id, name, priority, *, available=True, quality="1080p"):
+    def __init__(
+        self,
+        provider_id,
+        name,
+        priority,
+        *,
+        available=True,
+        quality="1080p",
+        variants=None,
+    ):
         self.id = provider_id
         self.name = name
         self.priority = priority
         self.timeout_seconds = 5.0
         self.available = available
         self.quality = quality
+        self.variants = variants or []
         self.calls = 0
 
     async def check(self, content):
@@ -33,6 +43,7 @@ class StubProvider:
             playlist_url=f"https://{self.id}.example.com/v.m3u8",
             quality=self.quality,
             filename="v.m3u8",
+            variants=self.variants,
         )
 
 
@@ -223,6 +234,188 @@ class ServerAddonTests(unittest.TestCase):
             ).status_code,
             400,
         )
+
+    def test_play_hls_applies_quality_selection_from_signed_token(self):
+        content = ResolvedContent(
+            tmdb_id="603", imdb_id="tt0133093", title="The Matrix", media_type="movie"
+        )
+        master_url = "https://stream.example/master.m3u8?sig=master-secret"
+        variants = [
+            {
+                "url": "https://cdn.example/video_1744p.m3u8?sig=1744-secret",
+                "quality": "1744p",
+                "height": 1744,
+                "audio_group": "stereo",
+            },
+            {
+                "url": "https://cdn.example/video_872p.m3u8?sig=872-secret",
+                "quality": "872p",
+                "height": 872,
+                "audio_group": "stereo",
+            },
+        ]
+        server.probe_cache.put(
+            addon.probe_cache_key("atlantic", content),
+            ProbeResult(
+                available=True,
+                playlist_url=master_url,
+                quality="1744p",
+                variants=variants,
+            ),
+        )
+        token = addon.encode_play_token(
+            {
+                "provider": "atlantic",
+                "tmdb_id": "603",
+                "imdb_id": "tt0133093",
+                "media_type": "movie",
+                "mode": "hls",
+                "quality": "872p",
+                "variant_selection": True,
+                "audio_group": "stereo",
+            },
+            addon.signing_secret(server.cfg),
+        )
+        with mock.patch.object(server, "ensure_job") as ensure_job:
+            response = self.client.get(
+                f"/play/hls/atlantic/{token}", follow_redirects=False
+            )
+
+        self.assertEqual(response.status_code, 307)
+        session_id = response.headers["location"].split("/hls/", 1)[1].split("/", 1)[0]
+        session = server.hls_sessions[session_id]
+        self.addCleanup(server.hls_sessions.pop, session_id, None)
+        self.assertEqual(
+            session["variant_filter"],
+            {(variants[1]["url"], "stereo")},
+        )
+        ensure_job.assert_not_called()
+        self.assertNotIn("cdn.example", token)
+        self.assertNotIn("sig=", token)
+
+    def test_hls_proxy_filters_master_to_selected_quality_and_audio_group(self):
+        session_id = "quality-filter-test"
+        master_url = "https://stream.example/master.m3u8?sig=master"
+        selected_url = "https://video.example/872.m3u8?sig=probe"
+        renewed_url = "https://video.example/872.m3u8?sig=refreshed"
+        master = (
+            "#EXTM3U\n"
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="stereo",NAME="English",URI="https://audio.example/stereo.m3u8?sig=a"\n'
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="surround",NAME="English",URI="https://audio.example/surround.m3u8?sig=b"\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=5,RESOLUTION=1920x1744,AUDIO="stereo"\n'
+            "https://video.example/1744.m3u8?sig=high\n"
+            '#EXT-X-STREAM-INF:BANDWIDTH=3,RESOLUTION=1280x872,AUDIO="stereo"\n'
+            f"{renewed_url}\n"
+            '#EXT-X-STREAM-INF:BANDWIDTH=3,RESOLUTION=1280x872,AUDIO="surround"\n'
+            "https://video.example/872-surround.m3u8?sig=other\n"
+        )
+        now = server.time.time()
+        server.hls_sessions[session_id] = {
+            "url": master_url,
+            "created": now,
+            "last_access": now,
+            "allowed_hosts": {"stream.example"},
+            "header_sets": [("https://atlantic.bz/", "https://atlantic.bz")],
+            "host_header_index": {},
+            "variant_filter": {(selected_url, "stereo")},
+            "variant_quality_filter": {("872p", "stereo")},
+            "selected_quality": "872p",
+            "selected_audio_group": "stereo",
+        }
+        self.addCleanup(server.hls_sessions.pop, session_id, None)
+
+        class FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, *, headers):
+                return server.httpx.Response(
+                    200,
+                    content=master.encode(),
+                    headers={"Content-Type": "application/vnd.apple.mpegurl"},
+                )
+
+        resource = server._encode_hls_resource(master_url)
+        with mock.patch.object(server.httpx, "AsyncClient", FakeAsyncClient):
+            response = self.client.get(f"/hls/{session_id}/{resource}")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.text.count("#EXT-X-STREAM-INF:"), 1)
+        self.assertIn('AUDIO="stereo"', response.text)
+        self.assertNotIn('AUDIO="surround"', response.text)
+        self.assertNotIn("1744.m3u8", response.text)
+        self.assertNotIn("872-surround.m3u8", response.text)
+        self.assertNotIn("sig=refreshed", response.text)
+
+    def test_run_download_forwards_selected_quality_and_audio_group(self):
+        captured = {}
+
+        def fake_downloader(**kwargs):
+            captured.update(kwargs)
+            return "ok"
+
+        with mock.patch.object(server, "_load_downloader", return_value=fake_downloader):
+            result = server._run_download(
+                "603",
+                "movie",
+                None,
+                None,
+                stream_only=False,
+                provider="atlantic",
+                quality="872p",
+                audio_group="stereo",
+            )
+
+        self.assertEqual(result, "ok")
+        self.assertEqual(captured["quality"], "872p")
+        self.assertEqual(captured["audio_group"], "stereo")
+
+    def test_provider_availability_lists_each_distinct_quality(self):
+        variants = [
+            {
+                "url": "https://cdn.example/v1744.m3u8?sig=high",
+                "quality": "1744p",
+                "height": 1744,
+                "audio_group": "stereo",
+            },
+            {
+                "url": "https://cdn.example/v1744.m3u8?sig=surround",
+                "quality": "1744p",
+                "height": 1744,
+                "audio_group": "surround",
+            },
+            {
+                "url": "https://cdn.example/v872.m3u8?sig=low",
+                "quality": "872p",
+                "height": 872,
+                "audio_group": "stereo",
+            },
+        ]
+        atlantic = StubProvider("atlantic", "Atlantic", 10, variants=variants)
+        content = ResolvedContent(
+            tmdb_id="603", imdb_id="tt0133093", title="The Matrix", media_type="movie"
+        )
+        with (
+            mock.patch.object(server, "build_providers", return_value=[atlantic]),
+            mock.patch.object(server, "resolve_content", return_value=content),
+        ):
+            response = self.client.get(
+                "/api/providers/atlantic/availability",
+                params={"tmdb_id": "603", "type": "movie"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [stream["name"] for stream in response.json()["streams"]],
+            ["Atlantic 1744p", "Atlantic 872p"],
+        )
+        self.assertEqual(atlantic.calls, 1)
 
     def test_provider_availability_probes_only_requested_provider(self):
         atlantic = StubProvider("atlantic", "Atlantic", 10)

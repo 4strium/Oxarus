@@ -142,6 +142,8 @@ def encode_play_token(payload: Mapping[str, Any], secret: str) -> str:
         "episode",
         "mode",
         "quality",
+        "variant_selection",
+        "audio_group",
         "filename",
         "title",
     ):
@@ -167,6 +169,14 @@ def decode_play_token(token: str, secret: str) -> dict[str, Any] | None:
     if payload.get("media_type") not in ("movie", "series"):
         return None
     if not isinstance(payload.get("tmdb_id"), str) or not payload["tmdb_id"]:
+        return None
+    if "variant_selection" in payload and not isinstance(
+        payload["variant_selection"], bool
+    ):
+        return None
+    if "quality" in payload and not isinstance(payload["quality"], str):
+        return None
+    if "audio_group" in payload and not isinstance(payload["audio_group"], str):
         return None
     return payload
 
@@ -268,6 +278,89 @@ class ProbeCache:
         self._entries.clear()
 
 
+_VIDEO_CODEC_LABELS = (
+    ("avc1", "H.264"),
+    ("avc3", "H.264"),
+    ("hvc1", "H.265"),
+    ("hev1", "H.265"),
+    ("av01", "AV1"),
+    ("vp09", "VP9"),
+    ("vp08", "VP8"),
+    ("mp4v", "MPEG-4"),
+)
+_AUDIO_CODEC_LABELS = (
+    ("mp4a", "AAC"),
+    ("ac-3", "AC-3"),
+    ("ec-3", "E-AC-3"),
+    ("ac-4", "AC-4"),
+    ("opus", "Opus"),
+    ("vorbis", "Vorbis"),
+    ("flac", "FLAC"),
+    ("alac", "ALAC"),
+    ("dts", "DTS"),
+    ("truehd", "TrueHD"),
+)
+_AUDIO_LAYOUTS = {
+    1: "1.0",
+    2: "2.0",
+    3: "2.1",
+    4: "4.0",
+    5: "5.0",
+    6: "5.1",
+    7: "6.1",
+    8: "7.1",
+}
+
+
+def _codec_label(codec: str, labels: tuple[tuple[str, str], ...]) -> str | None:
+    codec = codec.strip().lower()
+    return next((label for prefix, label in labels if codec.startswith(prefix)), None)
+
+
+def _variant_codec_labels(codecs: Any) -> tuple[str | None, str | None]:
+    if not isinstance(codecs, str):
+        return None, None
+    video_codec = None
+    audio_codec = None
+    for codec in codecs.split(","):
+        video_codec = video_codec or _codec_label(codec, _VIDEO_CODEC_LABELS)
+        audio_codec = audio_codec or _codec_label(codec, _AUDIO_CODEC_LABELS)
+    return video_codec, audio_codec
+
+
+def _audio_channel_layout(channels: Any) -> tuple[str | None, bool]:
+    if not isinstance(channels, str) or not channels:
+        return None, False
+    count_text, _, extension = channels.partition("/")
+    try:
+        count = int(count_text)
+    except ValueError:
+        return None, "JOC" in extension.upper()
+    return _AUDIO_LAYOUTS.get(count, f"{count} ch"), "JOC" in extension.upper()
+
+
+def _variant_audio(variant: Mapping[str, Any], audio_codec: str | None) -> list[str]:
+    layout, atmos = _audio_channel_layout(variant.get("audio_channels"))
+    group = variant.get("audio_group")
+    name = variant.get("audio_name")
+    label_parts = [audio_codec] if audio_codec else []
+    if layout:
+        label_parts.append(layout)
+    elif isinstance(name, str) and name:
+        label_parts.append(name)
+    elif isinstance(group, str) and group:
+        label_parts.append(group.replace("_", " ").title())
+    if atmos:
+        label_parts.append("Atmos")
+    language = variant.get("audio_language")
+    if isinstance(language, str) and language and not any(
+        language.casefold() in str(part).casefold() for part in label_parts
+    ):
+        label_parts.append(language.upper())
+    label = " ".join(label_parts)
+    return [label] if label else []
+
+
 def build_pending_stream(
     provider: Any,
     probe: Any,
@@ -277,12 +370,16 @@ def build_pending_stream(
     mode: str,
     secret: str,
     api_key: str = "",
+    quality: str | None = None,
+    variant_selection: bool = False,
+    audio_group: str | None = None,
+    variant: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if not getattr(probe, "available", False) or not getattr(
         probe, "playlist_url", None
     ):
         return None
-    quality = (
+    quality = quality or (
         probe.quality if isinstance(probe.quality, str) and probe.quality else "Auto"
     )
     filename = (
@@ -294,6 +391,9 @@ def build_pending_stream(
             else f"{content.title or 'video'}.mp4"
         )
     )
+    if mode == "download" and variant_selection:
+        stem, dot, suffix = filename.rpartition(".")
+        filename = f"{stem if dot else filename} [{quality}].{suffix if dot else 'mp4'}"
     token = encode_play_token(
         {
             "provider": provider.id,
@@ -304,6 +404,8 @@ def build_pending_stream(
             "episode": content.episode,
             "mode": mode,
             "quality": quality,
+            "variant_selection": variant_selection,
+            "audio_group": audio_group,
             "filename": filename,
             "title": content.title,
         },
@@ -314,13 +416,58 @@ def build_pending_stream(
         from urllib.parse import quote
 
         url += f"?key={quote(api_key)}"
-    if mode == "hls":
-        description = f"HLS • {quality}"
-    else:
-        description = f"File • {quality}"
-    return {
+    variant = variant or {}
+    video_codec, audio_codec = _variant_codec_labels(variant.get("codecs"))
+    audio = _variant_audio(variant, audio_codec)
+    height = variant.get("height")
+    if not isinstance(height, int) or height <= 0:
+        height = None
+    width = variant.get("width")
+    if not isinstance(width, int) or width <= 0:
+        width = None
+    pixel_height = variant.get("pixel_height")
+    if not isinstance(pixel_height, int) or pixel_height <= 0:
+        pixel_height = None
+    dimensions = variant.get("resolution")
+    if not isinstance(dimensions, str) or not dimensions:
+        dimensions = f"{width}x{pixel_height}" if width and pixel_height else None
+    bandwidth = variant.get("bandwidth")
+    bitrate = (
+        f"{bandwidth / 1_000_000:.1f} Mb/s"
+        if isinstance(bandwidth, (int, float)) and bandwidth > 0
+        else None
+    )
+    audio_text = " + ".join(audio)
+    details = [quality, dimensions, video_codec, audio_text, bitrate]
+    details = [part for part in details if part]
+    media_type = "HLS" if mode == "hls" else "File"
+    description = " • ".join([media_type, *details])
+    title = " • ".join([content.title, *details, media_type])
+    quality_description = " • ".join([filename, *details])
+    available_qualities = [
+        candidate["quality"]
+        for candidate in _playable_variants(probe)
+        if isinstance(candidate.get("quality"), str)
+    ]
+    stream = {
         "name": f"{provider.name} {quality}",
+        "title": title,
         "description": description,
+        "quality": quality_description,
+        "resolution": quality,
+        "height": height,
+        "width": width,
+        "pixel_height": pixel_height,
+        "dimensions": dimensions,
+        "video_codec": video_codec,
+        "audio": audio,
+        "audio_channels": variant.get("audio_channels"),
+        "audio_language": variant.get("audio_language"),
+        "audio_group": audio_group,
+        "bitrate": bitrate,
+        "filename": filename,
+        "format": "hls" if mode == "hls" else "mp4",
+        "available_qualities": available_qualities,
         "url": url,
         "behaviorHints": {
             "bingeGroup": f"{provider.id}-{slug_quality(quality)}",
@@ -328,6 +475,44 @@ def build_pending_stream(
             "notWebReady": True,
         },
     }
+    return stream
+
+
+def _playable_variants(probe: Any) -> list[dict[str, Any]]:
+    raw_variants = getattr(probe, "variants", None)
+    if not isinstance(raw_variants, list):
+        return []
+
+    normalized: list[tuple[int, dict[str, Any]]] = []
+    for index, variant in enumerate(raw_variants):
+        if not isinstance(variant, dict) or not isinstance(variant.get("url"), str):
+            continue
+        quality = variant.get("quality")
+        if not isinstance(quality, str) or not quality:
+            height = variant.get("height")
+            quality = f"{height}p" if isinstance(height, int) and height > 0 else "Auto"
+        height = variant.get("height")
+        if not isinstance(height, int) or height <= 0:
+            match = re.search(r"(\d{3,4})p", quality.lower())
+            height = int(match.group(1)) if match else -1
+        normalized.append((index, {**variant, "quality": quality, "height": height}))
+
+    normalized.sort(
+        key=lambda item: (
+            item[1]["height"] < 0,
+            -item[1]["height"] if item[1]["height"] >= 0 else item[0],
+            item[0],
+        )
+    )
+    result: list[dict[str, Any]] = []
+    seen_qualities: set[str] = set()
+    for _, variant in normalized:
+        quality_key = variant["quality"].casefold()
+        if quality_key in seen_qualities:
+            continue
+        seen_qualities.add(quality_key)
+        result.append(variant)
+    return result
 
 
 def dedup_streams(streams: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -369,17 +554,36 @@ async def collect_streams(
                     available=False, error=f"{type(exc).__name__}: {exc}"
                 )
             cache.put(key, probe)
-        stream = build_pending_stream(
-            provider,
-            probe,
-            content,
-            base_url=base_url,
-            mode=mode,
-            secret=secret,
-            api_key=api_key,
-        )
-        if stream is not None:
-            streams.append(stream)
+        variants = _playable_variants(probe)
+        if variants:
+            for variant in variants:
+                stream = build_pending_stream(
+                    provider,
+                    probe,
+                    content,
+                    base_url=base_url,
+                    mode=mode,
+                    secret=secret,
+                    api_key=api_key,
+                    quality=variant["quality"],
+                    variant_selection=True,
+                    audio_group=variant.get("audio_group"),
+                    variant=variant,
+                )
+                if stream is not None:
+                    streams.append(stream)
+        else:
+            stream = build_pending_stream(
+                provider,
+                probe,
+                content,
+                base_url=base_url,
+                mode=mode,
+                secret=secret,
+                api_key=api_key,
+            )
+            if stream is not None:
+                streams.append(stream)
     return dedup_streams(streams)
 
 

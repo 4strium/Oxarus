@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from dataclasses import dataclass, field
+from typing import Any, Protocol, runtime_checkable
 
 
 @dataclass
@@ -22,6 +22,7 @@ class ProbeResult:
     filename: str | None = None
     title: str | None = None
     error: str | None = None
+    variants: list[dict[str, Any]] = field(default_factory=list)
 
 
 @runtime_checkable
@@ -78,6 +79,13 @@ async def _extract_probe(provider_id: str, content: ResolvedContent) -> ProbeRes
                 title=result.get("title")
                 if isinstance(result.get("title"), str)
                 else None,
+                variants=[
+                    variant
+                    for variant in result.get("variants", [])
+                    if isinstance(variant, dict)
+                ]
+                if isinstance(result.get("variants"), list)
+                else [],
             )
         return ProbeResult(available=False, error="capture returned no playlist URL")
     if isinstance(result, str) and result.startswith(("http://", "https://")):

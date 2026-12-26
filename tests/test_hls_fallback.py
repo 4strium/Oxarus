@@ -41,6 +41,41 @@ class FakeAsyncClient:
 
 
 class HlsFallbackTests(unittest.TestCase):
+    def test_master_variants_retain_resolution_and_audio_track_metadata(self):
+        master = "https://stream.example/master.m3u8?sig=master"
+        video = "https://stream.example/video_1744p.m3u8?sig=video"
+        audio = "https://stream.example/audio-en.m3u8?sig=audio"
+        master_text = (
+            "#EXTM3U\n"
+            f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="stereo",NAME="English Stereo",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="2",URI="{audio}"\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=12500000,CODECS="hvc1.2.4.L153,ec-3",RESOLUTION=3838x1744,AUDIO="stereo"\n'
+            f"{video}\n"
+        )
+        media_text = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nsegment.ts\n"
+        client = FakeAsyncClient({video: FakeResponse(200, media_text)})
+
+        selected = asyncio.run(
+            downloader._validate_hls_candidate(
+                client, {"url": master, "content": master_text}, "atlantic"
+            )
+        )
+
+        self.assertIsNotNone(selected)
+        variant = selected["variants"][0]
+        self.assertEqual(variant["height"], 1744)
+        self.assertEqual(variant["resolution"], "3838x1744")
+        self.assertEqual(variant["width"], 3838)
+        self.assertEqual(variant["pixel_height"], 1744)
+        self.assertEqual(variant["bandwidth"], 12_500_000)
+        self.assertEqual(variant["codecs"], "hvc1.2.4.L153,ec-3")
+        self.assertEqual(variant["audio_group"], "stereo")
+        self.assertEqual(variant["audio_url"], audio)
+        self.assertEqual(variant["audio_name"], "English Stereo")
+        self.assertEqual(variant["audio_channels"], "2")
+        self.assertEqual(variant["audio_language"], "en")
+        self.assertEqual(variant["audio_default"], "YES")
+        self.assertEqual(variant["audio_autoselect"], "YES")
+
     def test_uses_alternate_master_when_primary_variants_return_502(self):
         primary = "https://stream.example/helios/master.m3u8?sig=primary"
         primary_1080 = "https://cdn.example/primary-1080.m3u8?sig=one"
@@ -112,9 +147,10 @@ class HlsFallbackTests(unittest.TestCase):
                 )
             )
 
-        self.assertEqual(selected["playlist_url"], variant_720)
+        self.assertEqual(selected["playlist_url"], master)
         self.assertEqual(selected["quality"], "720p")
-        self.assertEqual(selected["content"], media_text)
+        self.assertEqual(selected["content"], master_text)
+        self.assertEqual([variant["url"] for variant in selected["variants"]], [variant_720])
 
     def test_fails_when_no_candidate_has_a_valid_media_playlist(self):
         master = "https://stream.example/helios/master.m3u8?sig=master"
@@ -198,10 +234,69 @@ class HlsFallbackTests(unittest.TestCase):
         with mock.patch.object(server.httpx, "AsyncClient", return_value=client):
             info = asyncio.run(server._probe_hls(master, provider="atlantic"))
 
-        self.assertEqual(info["_source_url"], variant_720)
+        self.assertEqual(info["_source_url"], master)
         self.assertEqual(info["quality"], "720p")
         self.assertEqual(info["qualities"], ["720p"])
+        self.assertEqual([variant["url"] for variant in info["variants"]], [variant_720])
         self.assertEqual(info["duration"], 6)
+
+    def test_download_uses_only_the_selected_quality_and_audio_group(self):
+        master = "https://stream.example/master.m3u8?sig=master"
+        low_stereo = "https://stream.example/video_872p.m3u8?sig=low"
+        high_stereo = "https://stream.example/video_1744p.m3u8?sig=high"
+        audio_stereo = "https://stream.example/audio-stereo.m3u8?sig=audio"
+        master_text = (
+            "#EXTM3U\n"
+            f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="stereo",URI="{audio_stereo}"\n'
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="surround",URI="https://stream.example/audio-surround.m3u8"\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=5,RESOLUTION=3838x1744,AUDIO="stereo"\n'
+            f"{high_stereo}\n"
+            '#EXT-X-STREAM-INF:BANDWIDTH=3,RESOLUTION=1918x872,AUDIO="stereo"\n'
+            f"{low_stereo}\n"
+            '#EXT-X-STREAM-INF:BANDWIDTH=3,RESOLUTION=1918x872,AUDIO="surround"\n'
+            "https://stream.example/video_872p-surround.m3u8\n"
+        )
+        attempts = []
+
+        async def fake_ffmpeg(url, audio_url, output_path, request_headers):
+            attempts.append((url, audio_url))
+
+        with mock.patch.object(downloader, "_run_ffmpeg", side_effect=fake_ffmpeg):
+            quality = asyncio.run(
+                downloader._download_from_stream(
+                    master,
+                    Path("selected-quality.mp4"),
+                    provider="atlantic",
+                    master_content=master_text,
+                    requested_quality="872p",
+                    requested_audio_group="stereo",
+                )
+            )
+
+        self.assertEqual(quality, "872p")
+        self.assertEqual(attempts, [(low_stereo, audio_stereo)])
+
+    def test_download_does_not_fall_back_when_selected_quality_is_missing(self):
+        master = "https://stream.example/master.m3u8?sig=master"
+        master_text = (
+            "#EXTM3U\n"
+            '#EXT-X-STREAM-INF:BANDWIDTH=3,RESOLUTION=1918x872\n'
+            "https://stream.example/video_872p.m3u8\n"
+        )
+        with (
+            mock.patch.object(downloader, "_run_ffmpeg") as run_ffmpeg,
+            self.assertRaisesRegex(RuntimeError, "Selected quality 1744p is not available"),
+        ):
+            asyncio.run(
+                downloader._download_from_stream(
+                    master,
+                    Path("selected-quality.mp4"),
+                    provider="atlantic",
+                    master_content=master_text,
+                    requested_quality="1744p",
+                )
+            )
+        run_ffmpeg.assert_not_called()
 
     def test_legacy_probe_rejects_master_when_all_variants_fail(self):
         master = "https://stream.example/helios/master.m3u8?sig=master"

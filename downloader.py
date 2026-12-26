@@ -6,6 +6,7 @@ import json
 import re
 import time
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
@@ -57,6 +58,10 @@ def _detect_quality_hint(*sources: str) -> str | None:
     for quality in ("1080p", "720p", "480p"):
         if quality in haystack:
             return quality
+    height = re.search(r"(\d{3,4})p", haystack)
+    if height:
+        value = int(height.group(1))
+        return "4K" if value >= 2160 else f"{value}p"
     return None
 
 async def _is_hls_playlist_response(response) -> bool:
@@ -147,17 +152,30 @@ def hls_master_variants(
     then any higher qualities, then unknown height."""
     lines = [l.strip() for l in master_text.splitlines() if l.strip()]
 
-    audio_groups: dict[str, str] = {}
+    audio_groups: dict[str, dict[str, str | None]] = {}
     for line in lines:
         if line.startswith("#EXT-X-MEDIA:"):
             attrs = _parse_hls_attrs(line)
-            if attrs.get("TYPE") == "AUDIO" and attrs.get("URI"):
-                group = attrs.get("GROUP-ID", "")
-                if group not in audio_groups or attrs.get("DEFAULT") == "YES":
-                    audio_groups[group] = urljoin(master_url, attrs["URI"])
+            if attrs.get("TYPE") != "AUDIO":
+                continue
+            group = attrs.get("GROUP-ID", "")
+            audio_info = {
+                "url": urljoin(master_url, attrs["URI"]) if attrs.get("URI") else None,
+                "name": attrs.get("NAME"),
+                "channels": attrs.get("CHANNELS"),
+                "language": attrs.get("LANGUAGE"),
+                "characteristics": attrs.get("CHARACTERISTICS"),
+                "default": attrs.get("DEFAULT"),
+                "autoselect": attrs.get("AUTOSELECT"),
+            }
+            current = audio_groups.get(group)
+            if current is None or (
+                audio_info["default"] == "YES" and current["default"] != "YES"
+            ):
+                audio_groups[group] = audio_info
 
     variants: list[dict] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     for index, line in enumerate(lines):
         if not line.startswith("#EXT-X-STREAM-INF:"):
             continue
@@ -165,26 +183,40 @@ def hls_master_variants(
         if not uri:
             continue
         url = urljoin(master_url, uri)
-        if url in seen:
-            continue
-        seen.add(url)
-
         attrs = _parse_hls_attrs(line)
+        audio_group = attrs.get("AUDIO", "")
+        identity = (url, audio_group)
+        if identity in seen:
+            continue
+        seen.add(identity)
+
         label = re.search(r"(\d{3,4})p", f"{attrs.get('NAME', '')} {uri}".lower())
         height: int | None = int(label.group(1)) if label else None
         resolution = re.fullmatch(r"(\d+)x(\d+)", attrs.get("RESOLUTION", ""))
+        width = int(resolution.group(1)) if resolution else None
+        pixel_height = int(resolution.group(2)) if resolution else None
         if height is None and resolution:
-            width, res_height = int(resolution.group(1)), int(resolution.group(2))
             # Widescreen movies (1920x804) remain "1080p".
-            height = max(res_height, round(width * 9 / 16))
+            height = max(pixel_height, round(width * 9 / 16))
         bandwidth_raw = attrs.get("BANDWIDTH", "")
         bandwidth = int(bandwidth_raw) if bandwidth_raw.isdigit() else 0
+        audio_info = audio_groups.get(audio_group, {})
         variants.append({
             "height": height,
+            "width": width,
+            "pixel_height": pixel_height,
+            "resolution": attrs.get("RESOLUTION") or None,
             "bandwidth": bandwidth,
             "codecs": attrs.get("CODECS", ""),
             "url": url,
-            "audio_url": audio_groups.get(attrs.get("AUDIO", "")),
+            "audio_group": audio_group or None,
+            "audio_url": audio_info.get("url"),
+            "audio_name": audio_info.get("name"),
+            "audio_channels": audio_info.get("channels"),
+            "audio_language": audio_info.get("language"),
+            "audio_characteristics": audio_info.get("characteristics"),
+            "audio_default": audio_info.get("default"),
+            "audio_autoselect": audio_info.get("autoselect"),
         })
 
     def preference(item: dict):
@@ -201,10 +233,10 @@ def hls_master_variants(
 
 def _hls_variant_candidates(
     master_text: str, master_url: str, max_height: int = 1080
-) -> list[tuple[int | None, str, str | None]]:
-    """Return variants as (height, url, audio_url), in priority order."""
+) -> list[tuple[int | None, str, str | None, str | None]]:
+    """Return variants as (height, url, audio_url, audio_group), in priority order."""
     return [
-        (v["height"], v["url"], v["audio_url"])
+        (v["height"], v["url"], v["audio_url"], v["audio_group"])
         for v in hls_master_variants(master_text, master_url, max_height)
         if is_safe_hls_url(v["url"])
     ]
@@ -253,7 +285,7 @@ def is_safe_hls_url(url: str) -> bool:
 def _quality_for_height(height: int | None) -> str | None:
     if height is None:
         return None
-    return "4K" if height >= 2000 else f"{height}p"
+    return "4K" if height >= 2160 else f"{height}p"
 
 
 async def _fetch_hls_playlist(
@@ -296,7 +328,7 @@ async def _fetch_hls_playlist(
 
 async def _validate_hls_candidate(
     client: httpx.AsyncClient, candidate: dict[str, str], provider: str
-) -> dict[str, str | None] | None:
+) -> dict[str, Any] | None:
     """Return a usable master or media playlist for one captured candidate."""
     url = candidate["url"]
     if not is_safe_hls_url(url):
@@ -335,27 +367,40 @@ async def _validate_hls_candidate(
     if not working_variants:
         return None
 
-    best_variant, best_content = working_variants[0]
-    quality = _quality_for_height(best_variant["height"])
-    if len(working_variants) == len(variants):
-        return {
-            "playlist_url": url,
-            "content": content,
-            "quality": _detect_quality_hint(url, content) or quality,
+    quality_options = [
+        {
+            "url": variant["url"],
+            "quality": _quality_for_height(variant["height"])
+            or _detect_quality_hint(variant["url"])
+            or "Auto",
+            "height": variant["height"],
+            "width": variant["width"],
+            "pixel_height": variant["pixel_height"],
+            "resolution": variant["resolution"],
+            "bandwidth": variant["bandwidth"],
+            "codecs": variant["codecs"],
+            "audio_group": variant["audio_group"],
+            "audio_url": variant["audio_url"],
+            "audio_name": variant["audio_name"],
+            "audio_channels": variant["audio_channels"],
+            "audio_language": variant["audio_language"],
+            "audio_characteristics": variant["audio_characteristics"],
+            "audio_default": variant["audio_default"],
+            "audio_autoselect": variant["audio_autoselect"],
         }
-
-    # Do not expose variants already known to fail. A direct media playlist is
-    # safer than returning a master containing broken renditions.
+        for variant, _ in working_variants
+    ]
     return {
-        "playlist_url": best_variant["url"],
-        "content": best_content,
-        "quality": quality or _detect_quality_hint(best_variant["url"], best_content),
+        "playlist_url": url,
+        "content": content,
+        "quality": quality_options[0]["quality"],
+        "variants": quality_options,
     }
 
 
 async def _select_playable_hls_candidate(
     candidates: list[dict[str, str]], provider: str
-) -> dict[str, str | None]:
+) -> dict[str, Any]:
     """Select the first captured playlist with at least one working rendition."""
     async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
         for candidate in candidates:
@@ -433,28 +478,50 @@ async def _download_from_stream(
     output_path: Path,
     provider: str,
     master_content: str | None = None,
+    requested_quality: str | None = None,
+    requested_audio_group: str | None = None,
 ) -> str | None:
-    """Download the stream targeting 1080p, then fall back if a variant fails.
+    """Download the requested quality exactly, or use automatic fallback when unset.
     Return the downloaded quality (e.g. "1080p") when known."""
     header_blobs = [
         (f"Referer: {ref}\r\n" if ref else "") + (f"Origin: {org}\r\n" if org else "")
         for ref, org in hls_header_sets(target, provider)
     ]
 
-    candidates: list[tuple[int | None, str, str | None]] = []
+    candidates: list[tuple[int | None, str, str | None, str | None]] = []
     if master_content and "#EXT-X-STREAM-INF" in master_content:
         candidates = _hls_variant_candidates(master_content, target)
-    # Last resort: let FFmpeg choose from the master playlist.
-    candidates.append((None, target, None))
+    if requested_quality:
+        candidates = [
+            candidate
+            for candidate in candidates
+            if (
+                _quality_for_height(candidate[0])
+                or _detect_quality_hint(candidate[1])
+                or "Auto"
+            )
+            == requested_quality
+            and (
+                requested_audio_group is None
+                or candidate[3] == requested_audio_group
+            )
+        ][:1]
+        if not candidates:
+            raise RuntimeError(
+                f"Selected quality {requested_quality} is not available in the HLS master."
+            )
+    else:
+        # Last resort: let FFmpeg choose from the master playlist.
+        candidates.append((None, target, None, None))
 
     last_error: RuntimeError | None = None
-    for height, url, audio_url in candidates:
-        label = f"{height}p" if height else "automatic quality"
+    for height, url, audio_url, _audio_group in candidates:
+        label = _quality_for_height(height) or _detect_quality_hint(url) or "automatic quality"
         print(f"\n[INFO] Download attempt ({label})...")
         for request_headers in header_blobs:
             try:
                 await _run_ffmpeg(url, audio_url, output_path, request_headers)
-                return f"{height}p" if height else None
+                return _quality_for_height(height) or _detect_quality_hint(url)
             except RuntimeError as e:
                 last_error = e
                 output_path.unlink(missing_ok=True)
@@ -471,6 +538,8 @@ async def extract_video_stream(
     episode: int | None = None,
     output_dir: str | Path | None = None,
     stream_only: bool = False,
+    quality: str | None = None,
+    audio_group: str | None = None,
 ) -> Path | str | dict:
     target_playlist_url: str | None = None
     playlist_candidates: list[dict[str, str]] = []
@@ -505,6 +574,10 @@ async def extract_video_stream(
     # Title/filename come from the TMDB lookup; quality is refined later
     # from the intercepted HLS playlist / download.
     output_filename = default_filename
+    if quality and not stream_only:
+        stem = Path(default_filename).stem
+        suffix = Path(default_filename).suffix or ".mp4"
+        output_filename = _safe_component(f"{stem} [{quality}]{suffix}", default_filename)
     media_title = tmdb_data['title']
     quality_hint = None
 
@@ -633,7 +706,7 @@ async def extract_video_stream(
     if not playlist_candidates:
         raise RuntimeError("Unable to retrieve the video stream link (M3U8).")
 
-    selected_source: dict[str, str | None] | None = None
+    selected_source: dict[str, Any] | None = None
     if stream_only:
         selected_source = await _select_playable_hls_candidate(playlist_candidates, provider)
         target_playlist_url = selected_source["playlist_url"]
@@ -650,6 +723,8 @@ async def extract_video_stream(
                     dl_output_path,
                     provider=provider,
                     master_content=candidate["content"],
+                    requested_quality=quality,
+                    requested_audio_group=audio_group,
                 )
                 target_playlist_url = candidate["url"]
                 quality_hint = downloaded_quality or _detect_quality_hint(
@@ -671,6 +746,7 @@ async def extract_video_stream(
         "filename": _safe_component(output_filename, default_filename),
         "title": media_title,
         "quality": quality_hint,
+        "variants": selected_source.get("variants", []) if selected_source else [],
         "dl_output_path": dl_output_path,
     }
 

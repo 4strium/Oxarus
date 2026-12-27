@@ -912,6 +912,14 @@ def check_key(request: Request) -> None:
         raise HTTPException(401, "Invalid API key")
 
 
+def _check_path_key(api_key: str) -> None:
+    expected = cfg["api_key"]
+    if not expected:
+        return
+    if not hmac.compare_digest(api_key.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(401, "Invalid API key")
+
+
 def base_url(request: Request) -> str:
     return (cfg["public_url"] or str(request.base_url)).rstrip("/")
 
@@ -1444,19 +1452,13 @@ async def health():
 # ---- Manifest + provider generated from config.json ----------------------- #
 
 
-@app.get("/manifest.json")
+@app.api_route("/manifest.json", methods=["GET", "HEAD"])
 async def manifest(request: Request):
     return JSONResponse(addon_module.build_manifest(cfg))
 
 
-@app.get("/plugin/manifest.json")
-async def plugin_manifest(request: Request):
-    """Nuvio plugin (scrapers) manifest: one entry per enabled provider.
-
-    Each entry points at a generated /providers/{provider_id}.js file.
-    The legacy single localserver entry is no longer listed here; its
-    /providers/localserver.js file is still served for existing installs.
-    """
+def _render_plugin_manifest() -> JSONResponse:
+    """Build the Nuvio plugin (scrapers) manifest response."""
     p = cfg["provider"]
     version = (cfg.get("addon") or {}).get("version") or p["version"]
     scrapers = [
@@ -1486,7 +1488,29 @@ async def plugin_manifest(request: Request):
     return JSONResponse(body)
 
 
-@app.get("/providers/localserver.js")
+@app.api_route("/plugin/manifest.json", methods=["GET", "HEAD"])
+async def plugin_manifest(request: Request):
+    """Nuvio plugin (scrapers) manifest: one entry per enabled provider.
+
+    Each entry points at a generated /providers/{provider_id}.js file.
+    The legacy single localserver entry is no longer listed here; its
+    /providers/localserver.js file is still served for existing installs.
+    """
+    return _render_plugin_manifest()
+
+
+@app.api_route("/plugin/{api_key}/manifest.json", methods=["GET", "HEAD"])
+async def plugin_manifest_with_key(api_key: str):
+    """Variant of /plugin/manifest.json carrying the API key in the path.
+
+    Avoids query strings (?key=...) that clients like Nuvio TV break when
+    appending providers/{id}.js to the manifest URL.
+    """
+    _check_path_key(api_key)
+    return _render_plugin_manifest()
+
+
+@app.api_route("/providers/localserver.js", methods=["GET", "HEAD"])
 async def provider_js(request: Request):
     code = PROVIDER_TEMPLATE.read_text(encoding="utf-8")
     p = cfg["provider"]
@@ -1541,12 +1565,12 @@ def _render_provider_plugin(request: Request, provider_id: str) -> Response:
     return Response(code, media_type="application/javascript; charset=utf-8")
 
 
-@app.get("/providers/{provider_id}.js")
+@app.api_route("/providers/{provider_id}.js", methods=["GET", "HEAD"])
 async def provider_plugin_js(request: Request, provider_id: str):
     return _render_provider_plugin(request, provider_id)
 
 
-@app.get("/plugin/providers/{provider_id}.js")
+@app.api_route("/plugin/providers/{provider_id}.js", methods=["GET", "HEAD"])
 async def plugin_provider_js(request: Request, provider_id: str):
     """Alias of /providers/{provider_id}.js.
 
@@ -1554,6 +1578,21 @@ async def plugin_provider_js(request: Request, provider_id: str):
     against the manifest URL, i.e. /plugin/manifest.json ->
     /plugin/providers/{id}.js, so that path must serve the plugin too.
     """
+    return _render_provider_plugin(request, provider_id)
+
+
+@app.api_route(
+    "/plugin/{api_key}/providers/{provider_id}.js", methods=["GET", "HEAD"]
+)
+async def plugin_provider_js_with_key(
+    request: Request, api_key: str, provider_id: str
+):
+    """Alias of /providers/{provider_id}.js carrying the API key in the path.
+
+    Matches /plugin/{api_key}/manifest.json when Nuvio resolves the relative
+    filename "providers/{id}.js" against the manifest URL.
+    """
+    _check_path_key(api_key)
     return _render_provider_plugin(request, provider_id)
 
 
@@ -2295,6 +2334,13 @@ if __name__ == "__main__":
     ip = local_ip()
     shown = (cfg["public_url"] or f"http://{ip}:{cfg['port']}").rstrip("/")
     log.info("Server listening at %s (bind=%s:%s)", shown, cfg["host"], cfg["port"])
-    log.info("Nuvio plugin manifest: %s/plugin/manifest.json", shown)
+    if cfg["api_key"]:
+        log.info(
+            "Nuvio plugin manifest: %s/plugin/%s/manifest.json",
+            shown,
+            quote(cfg["api_key"], safe=""),
+        )
+    else:
+        log.info("Nuvio plugin manifest: %s/plugin/manifest.json", shown)
     log.info("Download directory: %s", DOWNLOAD_DIR)
     uvicorn.run(app, host=cfg["host"], port=int(cfg["port"]), log_level="info")

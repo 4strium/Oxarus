@@ -714,6 +714,100 @@ class ServerAddonTests(unittest.TestCase):
             self.assertEqual(alias.text, self.client.get(f"/providers/{provider_id}.js").text)
         self.assertEqual(self.client.get("/plugin/providers/nope.js").status_code, 404)
 
+    def test_plugin_routes_with_api_key_in_path(self):
+        key = "secret-key"
+        with mock.patch.dict(server.cfg, {"api_key": key}):
+            manifest = self.client.get(f"/plugin/{key}/manifest.json")
+            self.assertEqual(manifest.status_code, 200)
+            self.assertTrue(
+                manifest.headers["content-type"].startswith("application/json")
+            )
+            self.assertEqual(
+                manifest.json(), self.client.get("/plugin/manifest.json").json()
+            )
+            self.assertEqual(
+                self.client.get("/plugin/wrong/manifest.json").status_code, 401
+            )
+
+            for provider_id in ("atlantic", "nontongo"):
+                js = self.client.get(f"/plugin/{key}/providers/{provider_id}.js")
+                self.assertEqual(js.status_code, 200, provider_id)
+                self.assertTrue(
+                    js.headers["content-type"].startswith("application/javascript")
+                )
+                self.assertIn("function getStreams(", js.text)
+                self.assertIn(f'"{key}"', js.text)
+                self.assertEqual(
+                    js.text, self.client.get(f"/providers/{provider_id}.js").text
+                )
+            self.assertEqual(
+                self.client.get(f"/plugin/{key}/providers/nope.js").status_code, 404
+            )
+            self.assertEqual(
+                self.client.get("/plugin/wrong/providers/atlantic.js").status_code, 401
+            )
+
+        # Non-ASCII key should return 401 rather than 500 when a key is configured.
+        with mock.patch.dict(server.cfg, {"api_key": key}):
+            self.assertEqual(
+                self.client.get("/plugin/cl%C3%A9/manifest.json").status_code, 401
+            )
+
+        # When OXARUS_API_KEY is unset, path-key routes remain accessible.
+        with mock.patch.dict(server.cfg, {"api_key": ""}):
+            self.assertEqual(
+                self.client.get(f"/plugin/{key}/manifest.json").status_code, 200
+            )
+            self.assertEqual(
+                self.client.get(f"/plugin/{key}/providers/atlantic.js").status_code,
+                200,
+            )
+
+    def test_plugin_and_provider_routes_allow_head(self):
+        key = "secret-key"
+        with mock.patch.dict(server.cfg, {"api_key": key}):
+            json_routes = (
+                "/manifest.json",
+                "/plugin/manifest.json",
+                f"/plugin/{key}/manifest.json",
+            )
+            for route in json_routes:
+                response = self.client.head(route)
+                self.assertEqual(response.status_code, 200, route)
+                self.assertTrue(
+                    response.headers["content-type"].startswith("application/json"),
+                    route,
+                )
+                self.assertEqual(response.content, b"", route)
+
+            js_routes = (
+                "/providers/localserver.js",
+                "/providers/atlantic.js",
+                "/plugin/providers/atlantic.js",
+                f"/plugin/{key}/providers/atlantic.js",
+            )
+            for route in js_routes:
+                response = self.client.head(route)
+                self.assertEqual(response.status_code, 200, route)
+                self.assertTrue(
+                    response.headers["content-type"].startswith(
+                        "application/javascript"
+                    ),
+                    route,
+                )
+                self.assertEqual(response.content, b"", route)
+
+            self.assertEqual(
+                self.client.head("/plugin/wrong/manifest.json").status_code, 401
+            )
+            self.assertEqual(
+                self.client.head("/plugin/wrong/providers/atlantic.js").status_code,
+                401,
+            )
+            self.assertEqual(
+                self.client.head(f"/plugin/{key}/providers/nope.js").status_code, 404
+            )
+
     def test_series_id(self):
         self._stubbed()
         with mock.patch.object(

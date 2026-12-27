@@ -93,15 +93,19 @@ curl -H "x-api-key: your-server-key" "http://your-computer:9500/api/library"
   wrong): `/api/providers/{provider}/availability`,
   `/play/{mode}/{provider}/{token}`, `/api/streams`, `/api/streams/hls`,
   `/api/streams/download`, `/api/library`, `/api/jobs`,
-  `/hls/{session_id}/{resource}`, and `/media/{file_id}/{filename}`.
+  `/hls/{session_id}/{resource}`, `/media/{file_id}/{filename}`, and the
+  path-key plugin routes `/plugin/{key}/manifest.json` and
+  `/plugin/{key}/providers/{provider}.js` (key passed in the URL path instead
+  of `?key=`).
 - Unprotected routes: `/health`, `/manifest.json`, `/plugin/manifest.json`,
   `/providers/{provider}.js`, `/plugin/providers/{provider}.js`,
   `/providers/localserver.js`, and `/stream/{media_type}/{content_id}`.
+- The manifest and provider endpoints accept both `GET` and `HEAD` requests.
 - The generated Nuvio plugin files (`/providers/*.js`) embed the active
   `OXARUS_API_KEY`, and server-generated `/play/...`, `/hls/...`, and
-  `/media/...` URLs append `?key=...` automatically. Because the manifest and
-  plugin JS routes are public, only expose Oxarus on a trusted network or
-  behind a reverse proxy if you need strict access control.
+  `/media/...` URLs append `?key=...` automatically. Because the unprefixed
+  manifest and plugin JS routes are public, only expose Oxarus on a trusted
+  network or behind a reverse proxy if you need strict access control.
 
 ### Other settings
 
@@ -159,7 +163,7 @@ export TMDB_API_KEY="your-tmdb-key"      # Linux/macOS; see Configure above
 python server.py
 ```
 
-Add `http://your-computer:9500/plugin/manifest.json` to Nuvio (replace `your-computer` with your computer's IP address). Then search for a movie or TV episode as usual.
+Add `http://your-computer:9500/plugin/manifest.json` to Nuvio (replace `your-computer` with your computer's IP address). When `OXARUS_API_KEY` is set, use `http://your-computer:9500/plugin/<key>/manifest.json` instead (no `?key=` query string, which breaks relative provider resolution on clients like Nuvio TV; Oxarus prints the exact URL at startup). Then search for a movie or TV episode as usual.
 
 ### How provider selection works
 
@@ -172,12 +176,14 @@ Add `http://your-computer:9500/plugin/manifest.json` to Nuvio (replace `your-com
 
 ### Per-provider plugins
 
-The plugin manifest at `/plugin/manifest.json` lists one Nuvio plugin per
+The plugin manifest at `/plugin/manifest.json` (or `/plugin/{key}/manifest.json`
+when passing `OXARUS_API_KEY` in the path) lists one Nuvio plugin per
 enabled provider (for example, `oxarus-atlantic` or `oxarus-nontongo`). Each plugin is served,
 generated from `provider/provider.template.js`, at
- `/providers/{provider}.js` (also aliased under `/plugin/providers/{provider}.js`,
- where Nuvio resolves the manifest's relative filename) and only asks the
- server about its own provider:
+`/providers/{provider}.js` (also aliased under `/plugin/providers/{provider}.js`
+and `/plugin/{key}/providers/{provider}.js`, where Nuvio resolves the
+manifest's relative filename) and only asks the server about its own provider.
+All manifest and provider routes accept both `GET` and `HEAD`:
 
 ```text
 GET /api/providers/{provider}/availability?tmdb_id=...&type=movie|tv&season=...&episode=...&mode=hls|download

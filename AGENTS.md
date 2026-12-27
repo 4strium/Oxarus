@@ -17,7 +17,7 @@ Oxarus is a local Python server for Nuvio. It resolves TMDB metadata, probes mul
 - `tests/`: `unittest` suite using mocked browser capture and TMDB requests.
 - `downloads/` and `library.json`: Local runtime media and index; never commit them.
 
-`/plugin/manifest.json` publishes one plugin per enabled provider. Each plugin calls `/api/providers/{provider_id}/availability`, which probes only that provider (cached HLS capture) and returns signed `/play/{mode}/{provider}/{token}` URLs. Playback capture or file download starts only after the user selects a stream in Nuvio.
+`/plugin/manifest.json` (and `/plugin/{api_key}/manifest.json` when passing the API key in the path) publishes one plugin per enabled provider. Each plugin calls `/api/providers/{provider_id}/availability`, which probes only that provider (cached HLS capture) and returns signed `/play/{mode}/{provider}/{token}` URLs. Playback capture or file download starts only after the user selects a stream in Nuvio. All manifest and provider endpoints allow both `GET` and `HEAD`.
 
 ## Adding a Provider
 For sources compatible with the generic browser/HLS capture pipeline:
@@ -40,9 +40,11 @@ For sources compatible with the generic browser/HLS capture pipeline:
 ## Authentication
 When `OXARUS_API_KEY` is set:
 - Protected routes (enforced by `check_key()`): `/api/providers/{id}/availability`, `/play/{mode}/{provider}/{token}`, `/api/streams*`, `/api/library`, `/api/jobs`, `/hls/{session_id}/{resource}`, and `/media/{file_id}/{filename}`.
-- Clients must supply the key via the `x-api-key` header (checked first) or the `?key=...` / `&key=...` query parameter (URL-encoded if needed).
+- Path-key plugin routes (enforced by `_check_path_key()`): `/plugin/{api_key}/manifest.json` and `/plugin/{api_key}/providers/{id}.js` carry the key in the URL path instead of `?key=...` so clients like Nuvio TV can resolve relative `providers/{id}.js` paths cleanly. These routes return `401` on invalid (including non-ASCII) keys when `OXARUS_API_KEY` is set, and remain accessible when it is unset.
+- Clients calling `check_key()`-protected routes must supply the key via the `x-api-key` header (checked first) or the `?key=...` / `&key=...` query parameter (URL-encoded if needed).
 - Public routes: `/health`, `/manifest.json`, `/plugin/manifest.json`, `/providers/*.js`, `/plugin/providers/{id}.js`, and `/stream/{media_type}/{content_id}`.
 - Generated JS plugins and server-returned `/play`, `/hls`, and `/media` URLs automatically include `key=...`.
+- Startup logs print `.../plugin/<key>/manifest.json` (URL-encoded) when `OXARUS_API_KEY` is set, otherwise `.../plugin/manifest.json`.
 
 ## Setup, Run, and Verification
 Requires Python 3.10+.

@@ -1,60 +1,66 @@
-# Oxarus — repères pour contribuer
+# Oxarus — Agent Guide
 
-## But
-Oxarus est un serveur Python local pour Nuvio. Il résout les métadonnées TMDB, sonde plusieurs fournisseurs, expose un plugin par fournisseur et sert les flux HLS ou les fichiers téléchargés.
+## Purpose
+Oxarus is a local Python server for Nuvio. It resolves TMDB metadata, probes multiple providers, exposes one Nuvio plugin per enabled provider, and serves HLS streams or downloaded media files.
 
-## Architecture et fichiers clés
-- `server.py` : routes FastAPI, rendu des manifestes/plugins, tâches de lecture, proxy HLS et service de fichiers. Le plugin historique reste disponible sur `/providers/localserver.js`.
-- `addon.py` : orchestration des sondes fournisseur, cache, métadonnées des flux et jetons signés de lecture.
-- `configuration.py` : fusion des valeurs par défaut, `config.json` et secrets d’environnement uniquement (`TMDB_API_KEY`, `OXARUS_API_KEY` ; toute clé `tmdb_api_key` ou `api_key` dans `config.json` est ignorée). `NUVIO_CONFIG` peut remplacer le chemin du fichier.
-- `downloader.py` : capture Playwright des playlists HLS, validation des variantes, proxy headers et traitement FFmpeg du mode téléchargement.
-- `metadata.py` : requêtes TMDB, cache des résultats et journalisation des statuts HTTP sans clé API.
-- `providers/base.py` : contrats `Provider`, `ProviderSource`, `ProbeResult`, `ResolvedContent` et comportement de sonde commun.
-- `providers/<id>.py` : classe et réglages de source d’un fournisseur.
-- `providers/__init__.py` : registre explicite `_PROVIDER_TYPES`, construction depuis la configuration et liste des identifiants connus.
-- `provider/provider.template.js` : modèle du plugin Nuvio par fournisseur ; rendu avec `__BASE_URL__`, `__API_KEY__`, `__PROVIDER_ID__`, `__PROVIDER_NAME__`, `__AVAILABILITY_ENDPOINT__`.
-- `provider/localserver.template.js` : modèle historique de polling ; marqueurs `__BASE_URL__`, `__API_KEY__`, `__STREAMS_ENDPOINT__`, `__MAX_WAIT_MS__`, `__POLL_SECONDS__`.
-- `tests/` : tests `unittest`, avec capture navigateur et appels TMDB simulés.
-- `downloads/` et `library.json` : fichiers et index locaux, à ne pas committer.
+## Architecture and Key Files
+- `server.py`: FastAPI routes, manifest/plugin rendering, playback jobs, HLS proxy, and file serving. The legacy polling plugin remains available at `/providers/localserver.js`.
+- `addon.py`: Provider probe orchestration, caching, stream metadata, and signed playback tokens.
+- `configuration.py`: Merges defaults, `config.json`, and environment-only secrets (`TMDB_API_KEY`, `OXARUS_API_KEY`; any `tmdb_api_key` or `api_key` in `config.json` is ignored by `load_config()`). `NUVIO_CONFIG` overrides the config file path.
+- `downloader.py`: Playwright HLS playlist capture, variant validation, proxy headers, and FFmpeg handling for download mode.
+- `metadata.py`: TMDB requests, result caching, and HTTP status logging without exposing the TMDB API key.
+- `providers/base.py`: `Provider`, `ProviderSource`, `ProbeResult`, and `ResolvedContent` contracts, plus shared probing behavior.
+- `providers/<id>.py`: Provider class and source configuration.
+- `providers/__init__.py`: Explicit `_PROVIDER_TYPES` registry, config-based factory, and `known_provider_ids()`.
+- `provider/provider.template.js`: Per-provider Nuvio plugin template, rendered with `__BASE_URL__`, `__API_KEY__`, `__PROVIDER_ID__`, `__PROVIDER_NAME__`, and `__AVAILABILITY_ENDPOINT__`.
+- `provider/localserver.template.js`: Legacy polling plugin template, rendered with `__BASE_URL__`, `__API_KEY__`, `__STREAMS_ENDPOINT__`, `__MAX_WAIT_MS__`, and `__POLL_SECONDS__`.
+- `tests/`: `unittest` suite using mocked browser capture and TMDB requests.
+- `downloads/` and `library.json`: Local runtime media and index; never commit them.
 
-Le manifeste `/plugin/manifest.json` publie un plugin pour chaque fournisseur activé. Chaque plugin appelle `/api/providers/{provider_id}/availability`, qui ne sonde que ce fournisseur (capture HLS mise en cache) et retourne des URLs `/play/{mode}/{provider}/{token}`. La capture ou le téléchargement pour la lecture ne commence qu’après sélection dans Nuvio.
+`/plugin/manifest.json` publishes one plugin per enabled provider. Each plugin calls `/api/providers/{provider_id}/availability`, which probes only that provider (cached HLS capture) and returns signed `/play/{mode}/{provider}/{token}` URLs. Playback capture or file download starts only after the user selects a stream in Nuvio.
 
-## Ajouter un fournisseur
-Pour une source compatible avec la capture navigateur/HLS générique :
+## Adding a Provider
+For sources compatible with the generic browser/HLS capture pipeline:
 
-1. Créer `providers/<id>.py` avec une classe héritant de `BaseProvider` et déclarant un identifiant stable en minuscules, un nom d’affichage, une priorité par défaut et `source = ProviderSource(...)`.
-2. Renseigner `ProviderSource` :
-   - `base_url` : origine du site, utilisée pour les en-têtes de requête ;
-   - `movie_url` : modèle formaté avec l’identifiant source ;
-   - `tv_url` : modèle formaté avec l’identifiant source, la saison puis l’épisode ;
-   - `url_markers` : marqueurs facultatifs ; s’ils sont définis, tous doivent apparaître dans l’URL de réponse capturée ;
-   - `tmdb_supported` : si `False`, Oxarus passe l’identifiant IMDb obtenu via TMDB au modèle d’URL ;
-   - `hls_referer` : choisit la priorité entre la paire Referer/Origin du site et une requête sans ces en-têtes ;
-   - `play_button_selector`, `capture_blob_playlists`, `block_popups` : options facultatives pour les lecteurs nécessitant un clic, exposant une playlist HLS en Blob, ou ouvrant des fenêtres publicitaires.
-3. Importer la classe dans `providers/__init__.py`, l’ajouter à `_PROVIDER_TYPES` et l’exporter dans `__all__`. Le registre pilote la validation, `known_provider_ids()`, la configuration et les manifestes/plugins générés ; aucun autre tableau fournisseur parallèle ne doit être créé.
-4. Ajouter une entrée à `providers` dans `config.json`, avec `id`, `enabled` et `priority` (plus bas = sondé plus tôt). `name` peut remplacer le nom par défaut. Garder les paramètres par fournisseur dans `ProviderSource`, pas dans une nouvelle logique spécifique au serveur si le chemin commun suffit.
-5. Ajouter des tests dans `tests/` en simulant les réponses réseau/capture. Vérifier au minimum la construction/configuration, la disponibilité HLS et le contrat de lecture ; contrôler également `/plugin/manifest.json` et `/providers/{id}.js`.
+1. Create `providers/<id>.py` with a subclass of `BaseProvider` defining a stable lowercase `id`, display `name`, default `priority`, and `source = ProviderSource(...)`.
+2. Populate `ProviderSource`:
+   - `base_url`: Site origin, used for request headers.
+   - `movie_url`: URL template formatted with the source ID.
+   - `tv_url`: URL template formatted with the source ID, season, and episode (in that order).
+   - `url_markers`: Optional markers; when set, all of them must appear in the captured response URL.
+   - `tmdb_supported`: If `False`, Oxarus passes the IMDb ID resolved via TMDB to the URL template.
+   - `hls_referer`: Controls whether the site's `Referer`/`Origin` pair or a headerless request is tried first.
+   - `play_button_selector`, `capture_blob_playlists`, `block_popups`: Optional settings for players that require a click, expose an HLS playlist as a `blob:` URL, or open popup ads.
+3. Import the class in `providers/__init__.py`, register it in `_PROVIDER_TYPES`, and export it in `__all__`. This registry drives validation, `known_provider_ids()`, configuration, and generated manifests/plugins; do not introduce parallel provider registries.
+4. Add an entry under `providers` in `config.json` with `id`, `enabled`, and `priority` (lower = probed earlier). `name` optionally overrides the default display name. Keep per-provider settings in `ProviderSource` rather than adding server-side special cases when the shared path suffices.
+5. Add unit tests under `tests/` with mocked network/capture responses. Cover at minimum provider construction/configuration, HLS availability, and the playback contract; also verify `/plugin/manifest.json` and `/providers/{id}.js`.
 
-`BaseProvider.check()` s’appuie sur `downloader.extract_video_stream(..., stream_only=True)`. Le chemin `/play` réutilise cette capture par identifiant de fournisseur. NontonGo est enregistré sous `nontongo` ; son adaptation clique `button#playBtn.play-btn`, bloque les fenêtres ouvertes et matérialise la playlist HLS `blob:` en mémoire pour le proxy. Si une source nécessite une authentification, une extraction ou un téléchargement différents, modifier/étendre aussi le chemin de capture et de lecture : remplacer uniquement `check()` ne suffit pas à rendre le flux sélectionné lisible. Conserver les contrats `ProbeResult`, les jetons signés et les routes/templates Nuvio existants.
+`BaseProvider.check()` delegates to `downloader.extract_video_stream(..., stream_only=True)`. The `/play` path reuses this capture by provider ID. NontonGo is registered as `nontongo`; it clicks `button#playBtn.play-btn`, blocks popup windows, and materializes the `blob:` HLS playlist in memory for the proxy. If a source requires different authentication, extraction, or download logic, extend the capture and playback path as well — overriding `check()` alone is not sufficient to make the selected stream playable. Preserve `ProbeResult` contracts, signed tokens, and existing Nuvio routes/templates.
 
-## Installer, lancer, vérifier
-Python 3.10 ou ultérieur est demandé. Installation/lancement (Linux/macOS) :
+## Authentication
+When `OXARUS_API_KEY` is set:
+- Protected routes (enforced by `check_key()`): `/api/providers/{id}/availability`, `/play/{mode}/{provider}/{token}`, `/api/streams*`, `/api/library`, `/api/jobs`, `/hls/{session_id}/{resource}`, and `/media/{file_id}/{filename}`.
+- Clients must supply the key via the `x-api-key` header (checked first) or the `?key=...` / `&key=...` query parameter (URL-encoded if needed).
+- Public routes: `/health`, `/manifest.json`, `/plugin/manifest.json`, `/providers/*.js`, `/plugin/providers/{id}.js`, and `/stream/{media_type}/{content_id}`.
+- Generated JS plugins and server-returned `/play`, `/hls`, and `/media` URLs automatically include `key=...`.
+
+## Setup, Run, and Verification
+Requires Python 3.10+.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 playwright install chromium
-export TMDB_API_KEY="votre-cle"
-# export OXARUS_API_KEY="votre-cle-serveur"  # Optionnel
+export TMDB_API_KEY="your-tmdb-key"
+# export OXARUS_API_KEY="your-server-key"  # Optional
 python server.py
 ```
 
-FFmpeg doit être installé et accessible pour le mode téléchargement. `/health` vérifie la disponibilité du serveur ; l’adresse du manifeste est affichée au démarrage.
+- FFmpeg must be installed and on `PATH` for download mode.
+- `/health` verifies server availability; the manifest URL is printed at startup.
 
-Lorsque `OXARUS_API_KEY` est définie, les routes protégées (`check_key()` : `/api/providers/{id}/availability`, `/play/{mode}/{provider}/{token}`, `/api/streams*`, `/api/library`, `/api/jobs`, `/hls/{session_id}/{resource}`, `/media/{file_id}/{filename}`) exigent l’en-tête `x-api-key` (prioritaire) ou le paramètre d’URL `?key=...` / `&key=...` (encodé URL si besoin). Les routes `/health`, `/manifest.json`, `/plugin/manifest.json`, `/providers/*.js` (et `/plugin/providers/{id}.js`) et `/stream/{media_type}/{content_id}` restent publiques ; les plugins JS générés et les URLs `/play`, `/hls` et `/media` retournées par le serveur incluent automatiquement `key=...`.
-
-Vérifications après modification :
+Run these checks after every change:
 
 ```bash
 python -m unittest discover -s tests -v
@@ -62,14 +68,13 @@ ruff check server.py configuration.py addon.py downloader.py metadata.py tests/ 
 python -m py_compile server.py configuration.py addon.py downloader.py metadata.py
 ```
 
-Il n’y a pas d’étape distincte de build/package ni de workflow CI configuré. Ruff est une dépendance, sans configuration dédiée ; les commandes ci-dessus sont les contrôles du dépôt.
+There is no separate build/package step and no configured CI workflow. Ruff runs with default settings (no dedicated config file); the commands above are the repository's canonical checks.
 
-## Conventions et précautions
-- Python : `snake_case`, constantes `UPPER_SNAKE_CASE`, annotations de type ; les opérations réseau/serveur sont asynchrones quand le framework le permet.
-- Le JavaScript des modèles Nuvio reste en chaînes de promesses pour compatibilité Hermes ; éviter `async/await` dans ces templates.
-- Ne pas casser les routes publiques, le plugin historique ou les marqueurs de templates sans mettre à jour leur rendu et les tests correspondants.
-- Si l'on te demande d'ajouter un nouveau provider, fais en sorte de ne pas casser le fonctionnement des providers pré-éxistants.
-- Ne jamais mettre une clé TMDB ou une clé API serveur dans `config.json` ou Git : utiliser uniquement les variables d’environnement `TMDB_API_KEY` et `OXARUS_API_KEY` (toute valeur `tmdb_api_key` ou `api_key` dans `config.json` est ignorée par `load_config()`).
-- Les logs doivent refléter les échanges réseau utiles (endpoint, statut, catégorie de ressource, fournisseur), rester sobres. N'hésite pas à afficher les échanges réseaux avec les urls, jetons ou toutes autres informations utiles au débogage.
-- Playwright requiert Chromium ; FFmpeg est nécessaire uniquement pour le téléchargement.
-- Ne pas committer les téléchargements ni `library.json`.
+## Conventions and Guardrails
+- **Python**: Use `snake_case`, `UPPER_SNAKE_CASE` constants, and type annotations; prefer async network/server operations where the framework supports them.
+- **Nuvio JS templates**: Use Promise chains only for Hermes compatibility; avoid `async/await` in `provider/*.template.js`.
+- **Backward compatibility**: Do not break public routes, the legacy `/providers/localserver.js` plugin, or template placeholders without updating rendering and tests. When adding a new provider, do not break existing providers.
+- **Secrets**: Never put a TMDB key or server API key in `config.json` or Git. Use environment variables `TMDB_API_KEY` and `OXARUS_API_KEY` only (any `tmdb_api_key` or `api_key` in `config.json` is ignored by `load_config()`).
+- **Logging**: Keep logs concise and informative about network exchanges (endpoint, status, resource category, provider). Feel free to log network exchanges with URLs, tokens, or any other details useful for debugging.
+- **Runtime dependencies**: Playwright requires Chromium; FFmpeg is only required for download mode.
+- **Repository hygiene**: Do not commit `downloads/` or `library.json`.

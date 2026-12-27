@@ -6,7 +6,7 @@ Oxarus est un serveur Python local pour Nuvio. Il résout les métadonnées TMDB
 ## Architecture et fichiers clés
 - `server.py` : routes FastAPI, rendu des manifestes/plugins, tâches de lecture, proxy HLS et service de fichiers. Le plugin historique reste disponible sur `/providers/localserver.js`.
 - `addon.py` : orchestration des sondes fournisseur, cache, métadonnées des flux et jetons signés de lecture.
-- `configuration.py` : fusion des valeurs par défaut, `config.json` et secrets d’environnement (`NUVIO_CONFIG` peut remplacer le chemin du fichier).
+- `configuration.py` : fusion des valeurs par défaut, `config.json` et secrets d’environnement uniquement (`TMDB_API_KEY`, `OXARUS_API_KEY` ; toute clé `tmdb_api_key` ou `api_key` dans `config.json` est ignorée). `NUVIO_CONFIG` peut remplacer le chemin du fichier.
 - `downloader.py` : capture Playwright des playlists HLS, validation des variantes, proxy headers et traitement FFmpeg du mode téléchargement.
 - `metadata.py` : requêtes TMDB, cache des résultats et journalisation des statuts HTTP sans clé API.
 - `providers/base.py` : contrats `Provider`, `ProviderSource`, `ProbeResult`, `ResolvedContent` et comportement de sonde commun.
@@ -46,10 +46,13 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 playwright install chromium
 export TMDB_API_KEY="votre-cle"
+# export OXARUS_API_KEY="votre-cle-serveur"  # Optionnel
 python server.py
 ```
 
 FFmpeg doit être installé et accessible pour le mode téléchargement. `/health` vérifie la disponibilité du serveur ; l’adresse du manifeste est affichée au démarrage.
+
+Lorsque `OXARUS_API_KEY` est définie, les routes protégées (`check_key()` : `/api/providers/{id}/availability`, `/play/{mode}/{provider}/{token}`, `/api/streams*`, `/api/library`, `/api/jobs`, `/hls/{session_id}/{resource}`, `/media/{file_id}/{filename}`) exigent l’en-tête `x-api-key` (prioritaire) ou le paramètre d’URL `?key=...` / `&key=...` (encodé URL si besoin). Les routes `/health`, `/manifest.json`, `/plugin/manifest.json`, `/providers/*.js` (et `/plugin/providers/{id}.js`) et `/stream/{media_type}/{content_id}` restent publiques ; les plugins JS générés et les URLs `/play`, `/hls` et `/media` retournées par le serveur incluent automatiquement `key=...`.
 
 Vérifications après modification :
 
@@ -66,7 +69,7 @@ Il n’y a pas d’étape distincte de build/package ni de workflow CI configur�
 - Le JavaScript des modèles Nuvio reste en chaînes de promesses pour compatibilité Hermes ; éviter `async/await` dans ces templates.
 - Ne pas casser les routes publiques, le plugin historique ou les marqueurs de templates sans mettre à jour leur rendu et les tests correspondants.
 - Si l'on te demande d'ajouter un nouveau provider, fais en sorte de ne pas casser le fonctionnement des providers pré-éxistants.
-- Ne jamais mettre une clé TMDB dans `config.json` ou Git : utiliser `TMDB_API_KEY`. La clé serveur peut être fournie via `OXARUS_API_KEY`.
+- Ne jamais mettre une clé TMDB ou une clé API serveur dans `config.json` ou Git : utiliser uniquement les variables d’environnement `TMDB_API_KEY` et `OXARUS_API_KEY` (toute valeur `tmdb_api_key` ou `api_key` dans `config.json` est ignorée par `load_config()`).
 - Les logs doivent refléter les échanges réseau utiles (endpoint, statut, catégorie de ressource, fournisseur), rester sobres. N'hésite pas à afficher les échanges réseaux avec les urls, jetons ou toutes autres informations utiles au débogage.
 - Playwright requiert Chromium ; FFmpeg est nécessaire uniquement pour le téléchargement.
 - Ne pas committer les téléchargements ni `library.json`.

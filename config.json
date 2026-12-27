@@ -3,7 +3,6 @@
   "port": 9500,
   "public_url": "",
   "cors_origins": ["*"],
-  "api_key": "",
   "stream_provider": "atlantic",
   "providers": [
     { "id": "atlantic", "name": "Atlantic", "enabled": true, "priority": 10 },

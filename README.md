@@ -58,6 +58,51 @@ On Windows (PowerShell): `$env:TMDB_API_KEY = "your-tmdb-key"`
 Set it before starting the server. Any `tmdb_api_key` left in an old
 `config.json` is ignored.
 
+### Server API key (optional)
+
+To require authentication on protected server endpoints, set `OXARUS_API_KEY`
+as an environment variable — do not put it in `config.json`:
+
+```bash
+export OXARUS_API_KEY="your-server-key"   # Linux/macOS
+```
+
+On Windows (PowerShell): `$env:OXARUS_API_KEY = "your-server-key"`
+
+Leaving `OXARUS_API_KEY` unset (or empty) disables authentication. Any
+`api_key` left in an old `config.json` is completely ignored.
+
+When `OXARUS_API_KEY` is set, pass it either in the HTTP header `x-api-key`
+(checked first) or in the URL query string as `key`:
+
+```text
+GET http://your-computer:9500/api/providers/atlantic/availability?tmdb_id=603&type=movie&key=your-server-key
+GET http://your-computer:9500/api/library?key=your-server-key
+GET http://your-computer:9500/api/jobs?key=your-server-key
+```
+
+Use `?key=...` when it is the first query parameter and `&key=...` when other
+parameters are already present. URL-encode the value if it contains special
+characters (such as `+`, `/`, `=`, `&`, or spaces).
+
+```bash
+curl -H "x-api-key: your-server-key" "http://your-computer:9500/api/library"
+```
+
+- Protected routes (return `401 Invalid API key` when the key is missing or
+  wrong): `/api/providers/{provider}/availability`,
+  `/play/{mode}/{provider}/{token}`, `/api/streams`, `/api/streams/hls`,
+  `/api/streams/download`, `/api/library`, `/api/jobs`,
+  `/hls/{session_id}/{resource}`, and `/media/{file_id}/{filename}`.
+- Unprotected routes: `/health`, `/manifest.json`, `/plugin/manifest.json`,
+  `/providers/{provider}.js`, `/plugin/providers/{provider}.js`,
+  `/providers/localserver.js`, and `/stream/{media_type}/{content_id}`.
+- The generated Nuvio plugin files (`/providers/*.js`) embed the active
+  `OXARUS_API_KEY`, and server-generated `/play/...`, `/hls/...`, and
+  `/media/...` URLs append `?key=...` automatically. Because the manifest and
+  plugin JS routes are public, only expose Oxarus on a trusted network or
+  behind a reverse proxy if you need strict access control.
+
 ### Other settings
 
 Edit `config.json` for the rest:
@@ -101,14 +146,16 @@ Edit `config.json` for the rest:
   and timeout/TTL settings in seconds. Per-provider probing
   is capped by `provider_timeout_seconds`; one slow or broken provider never
   blocks the others.
-- `api_key` (optional) protects the server. Prefer setting it with the
-  `OXARUS_API_KEY` environment variable instead of `config.json`.
+
+API keys (`tmdb_api_key` and `api_key`) are never read from `config.json`; use
+the `TMDB_API_KEY` and `OXARUS_API_KEY` environment variables above.
 
 ## Start Oxarus
 
 ```bash
 source .venv/bin/activate
-export TMDB_API_KEY="your-tmdb-key"   # Linux/macOS; see Configure above
+export TMDB_API_KEY="your-tmdb-key"      # Linux/macOS; see Configure above
+# export OXARUS_API_KEY="your-server-key"  # Optional; protects API/media routes
 python server.py
 ```
 
@@ -286,6 +333,6 @@ python -m py_compile server.py configuration.py addon.py downloader.py metadata.
 Tests stub browser capture and TMDB requests, so the suite runs without
 Chromium or a real API key. There is no separate build/package step.
 
-Do not commit real TMDB or API keys to Git. The TMDB key is
-`TMDB_API_KEY` (environment only); the server `api_key` can be set with
-`OXARUS_API_KEY`.
+Do not commit real TMDB or server API keys to Git. Both `TMDB_API_KEY` and
+`OXARUS_API_KEY` are environment-only; any `tmdb_api_key` or `api_key` left in
+`config.json` is ignored.

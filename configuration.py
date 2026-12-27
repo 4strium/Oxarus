@@ -20,8 +20,8 @@ DEFAULTS: dict[str, Any] = {
     "port": 8000,
     "public_url": "",
     "cors_origins": ["*"],
-    "api_key": "",
-    # Note: no "tmdb_api_key" here — it is environment-only (TMDB_API_KEY).
+    # Note: no "api_key" or "tmdb_api_key" here — both are environment-only
+    # (OXARUS_API_KEY, TMDB_API_KEY).
     "tmdb_language": "fr-FR",
     "download_dir": "./downloads",
     "downloader": {"module": "downloader", "function": "extract_video_stream"},
@@ -67,22 +67,13 @@ def deep_merge(base: dict, override: dict) -> dict:
             out[k] = v
     return out
 
-# Environment variables override config.json for secrets, so they never
-# need to be committed to Git.
-ENV_OVERRIDES = {
-    "OXARUS_API_KEY": "api_key",
-}
-
-
 def load_config() -> dict:
     if not CONFIG_PATH.exists():
         raise SystemExit(f"Configuration file not found: {CONFIG_PATH}")
     with open(CONFIG_PATH, encoding="utf-8") as f:
         cfg = deep_merge(DEFAULTS, json.load(f))
-    # The TMDB key is environment-only: ignore any value left in config.json
-    # (e.g. in an older file) and use TMDB_API_KEY instead.
+    # Secrets are environment-only: ignore any values left in config.json
+    # (e.g. in an older file) and read them from environment variables instead.
     cfg["tmdb_api_key"] = os.environ.get("TMDB_API_KEY", "").strip()
-    for env_name, key in ENV_OVERRIDES.items():
-        if (value := os.environ.get(env_name, "").strip()):
-            cfg[key] = value
+    cfg["api_key"] = os.environ.get("OXARUS_API_KEY", "").strip()
     return cfg
